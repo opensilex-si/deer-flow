@@ -51,6 +51,8 @@ host_checks() {
     run_on_host "$instance" "bash $checks sandbox"
     echo "== 4. start guard"
     run_on_host "$instance" "bash $checks guard"
+    echo "== self-registration is closed"
+    run_on_host "$instance" "bash $checks register"
 }
 
 # Prints `name answers|denied` per model.

@@ -2,7 +2,7 @@
 # Prepare the host and start DeerFlow from the checkout this file is in. Run as
 # root. Safe to run twice.
 #
-#   setup.sh <data-volume-id> [initialize]
+#   ALLOWED_EMAIL_DOMAIN=<domain> setup.sh <data-volume-id> [initialize]
 set -euo pipefail
 
 VOLUME_ID=${1:?usage: setup.sh <data-volume-id>}
@@ -52,6 +52,7 @@ python3 "$REPO/deploy/aws/render_config.py" \
     --base "$REPO/config.example.yaml" \
     --overlay "$REPO/deploy/aws/config.overlay.yaml" \
     --out /data/config/config.yaml \
+    --set "ALLOWED_EMAIL_DOMAIN=${ALLOWED_EMAIL_DOMAIN:-}" \
     --model-arns "$model_arns"
 printf 'DEER_FLOW_ENV=production\nGATEWAY_ENABLE_DOCS=false\n' >/data/config/deerflow.env
 

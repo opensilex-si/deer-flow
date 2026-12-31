@@ -13,9 +13,13 @@ require_session_plugin() {
         die "install session-manager-plugin, the Session Manager plugin of the AWS CLI, first"
 }
 
+# The settings a host setup needs. Scripts call this before they change anything.
 require_ref() {
     : "${REPO_URL:?set REPO_URL, the git address the host clones}"
     [[ ${REF:-} =~ ^[0-9a-f]{40}$ ]] || die "set REF to the full commit id to deploy"
+    # render_config.py checks the same shape on the host.
+    [[ ${ALLOWED_EMAIL_DOMAIN:-} =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] ||
+        die "set ALLOWED_EMAIL_DOMAIN to the one email domain whose users may have accounts"
 }
 
 # The command line that runs a script as root on the host. Session Manager does
@@ -260,7 +264,7 @@ command -v git >/dev/null || { apt-get update -qq && apt-get install -y -qq git;
 [ -d /opt/deer-flow/.git ] || git clone -q $(printf '%q' "$REPO_URL") /opt/deer-flow
 git -C /opt/deer-flow fetch -q origin
 git -C /opt/deer-flow checkout -q --detach $REF
-bash /opt/deer-flow/deploy/aws/host/setup.sh $2 $initialize"
+ALLOWED_EMAIL_DOMAIN=$ALLOWED_EMAIL_DOMAIN bash /opt/deer-flow/deploy/aws/host/setup.sh $2 $initialize"
     # The volume now holds a filesystem, so it is never formatted again.
     [ -z "$initialize" ] || aws ec2 create-tags --resources "$2" --tags Key=deerflow-blank,Value=0
 }

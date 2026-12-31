@@ -37,6 +37,7 @@ EXPECTED_ACCOUNT_ID=<12 digit account id>         # no script changes another ac
 REPO_URL=https://github.com/<owner>/<fork>.git   # the host clones this
 REF=<full 40-character commit id>
 INSTANCE_TYPE=t4g.xlarge                          # arm64, at creation, see "Instance size"
+ALLOWED_EMAIL_DOMAIN=<domain>                    # accounts may use only this email domain
 ```
 
 Owner steps read `EXPECTED_ACCOUNT_ID` too. In CloudShell, set it on the command

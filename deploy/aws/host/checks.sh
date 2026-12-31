@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Acceptance checks that run on the host, as root. accept.sh calls them.
 #
-#   checks.sh chat | sandbox | guard | models | ingress | admin | resume
+#   checks.sh chat | sandbox | guard | models | register | ingress | admin | resume
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -16,9 +16,10 @@ address() { # container
     docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$1" | awk '{print $1}'
 }
 
-case ${1:?usage: checks.sh chat|sandbox|guard|models|ingress|admin|resume} in
+case ${1:?usage: checks.sh chat|sandbox|guard|models|register|ingress|admin|resume} in
 chat) gateway_python check_chat.py ;;
 models) gateway_python check_models.py ;;
+register) python3 "$REPO/deploy/aws/host/check_register.py" "http://$(address deer-flow-nginx):2026" /data/deer-flow/data/deerflow.db ;;
 ingress)
     parameter() {
         aws ssm get-parameter --region us-east-1 --name "/deerflow/$1" --query Parameter.Value --output text

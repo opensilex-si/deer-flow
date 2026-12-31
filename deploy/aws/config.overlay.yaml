@@ -1,6 +1,12 @@
 # Keys that replace or extend config.example.yaml on the AWS host.
 # render_config.py merges this file, fills the __NAME__ placeholders and adds
 # the `models:` section from models.json.
+# No self-registration. Operators add users with app.gateway.auth.create_user.
+auth:
+  local:
+    allow_registration: false
+    allowed_email_domains:
+      - __ALLOWED_EMAIL_DOMAIN__
 title:
   model_name: claude-haiku-5-5
 summarization:

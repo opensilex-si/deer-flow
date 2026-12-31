@@ -58,12 +58,32 @@ ARNS = {key: f"{APP}/{key}" for key in KEYS}
 
 
 def _rendered(arns=ARNS) -> str:
-    return render_config.render((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"), (AWS / "config.overlay.yaml").read_text(encoding="utf-8"), {}, arns)
+    return render_config.render((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"), (AWS / "config.overlay.yaml").read_text(encoding="utf-8"), {"ALLOWED_EMAIL_DOMAIN": "corp.example"}, arns)
 
 
 def test_render_refuses_a_missing_profile():
     with pytest.raises(ValueError, match="no profile ARN for: kimi"):
         _rendered({key: arn for key, arn in ARNS.items() if key != "kimi"})
+
+
+BAD_DOMAINS = [None, "", " ", "corp", "a@corp.example", "[corp.example]", "corp.example other.example", "corp.example\n- other.example"]
+
+
+@pytest.mark.parametrize("domain", BAD_DOMAINS)
+def test_render_refuses_a_missing_or_malformed_email_domain(domain):
+    values = {} if domain is None else {"ALLOWED_EMAIL_DOMAIN": domain}
+    overlay = (AWS / "config.overlay.yaml").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="ALLOWED_EMAIL_DOMAIN"):
+        render_config.render("{}", overlay, values, ARNS)
+
+
+def test_setup_gives_the_email_domain_to_the_renderer(tmp_path):
+    _stub(tmp_path, "python3", 'printf "%s\\n" "$@"')
+    script = (AWS / "host" / "setup.sh").read_text(encoding="utf-8")
+    command = re.search(r'^python3 "\$REPO/deploy/aws/render_config\.py"(?:.*\\\n)*.*$', script, re.MULTILINE)[0]
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "REPO": str(tmp_path), "model_arns": "{}", "ALLOWED_EMAIL_DOMAIN": "corp.example"}
+    result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + command], env=env, capture_output=True, text=True, timeout=60)
+    assert "--set\nALLOWED_EMAIL_DOMAIN=corp.example\n" in result.stdout, result.stderr
 
 
 def test_every_bedrock_model_constructs_offline_with_shared_admission(tmp_path, monkeypatch):
@@ -94,6 +114,8 @@ def test_every_bedrock_model_constructs_offline_with_shared_admission(tmp_path, 
     # The library would turn streaming off for models it does not list.
     assert [model.disable_streaming for model in models] == [False] * 5
     assert config.sandbox.network.mode == "allowlist"
+    assert config.auth.local.allow_registration is False
+    assert config.auth.local.allowed_email_domains == ["corp.example"]
     # Each sandbox may use 2 CPUs and 2 GB, on hosts with 4 or 8 vCPU.
     assert config.sandbox.replicas == 2
     assert "@sha256:" in config.sandbox.image
@@ -258,6 +280,37 @@ def host(tmp_path):
 
 def _host_script(name: str, env: dict, check: bool = False):
     return subprocess.run(["bash", str(AWS / "host" / name)], env=env, capture_output=True, text=True, check=check, timeout=60)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "passes"),
+    [(403, "registration_disabled", True), (400, "email_already_exists", False), (201, None, False), (403, "other", False)],
+)
+def test_the_registration_check_passes_only_on_a_refusal(tmp_path, status, code, passes):
+    received = []
+
+    class Site(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps({"detail": {"code": code}}).encode())
+
+        def log_message(self, *args):
+            pass
+
+    database = tmp_path / "deerflow.db"
+    with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("create table users (email text, system_role text)")
+        connection.execute("insert into users values ('boss@example.test', 'admin')")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        command = [sys.executable, str(AWS / "host" / "check_register.py"), f"http://127.0.0.1:{server.server_port}", str(database)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        server.shutdown()
+    assert (result.returncode == 0) is passes, result.stderr
+    # An existing address: a site that is still open cannot create an account from it.
+    assert [(path, body["email"]) for path, body in received] == [("/api/v1/auth/register", "boss@example.test")]
 
 
 @posix
@@ -1087,6 +1140,7 @@ def deploy(tmp_path):
         "FAKE_STATE": str(state),
         "REPO_URL": "https://example.test/repo.git",
         "REF": "a" * 40,
+        "ALLOWED_EMAIL_DOMAIN": "corp.example",
         "STACK": "deerflow",
         "EXPECTED_ACCOUNT_ID": "111122223333",
         "WAIT_TRIES": "3",
@@ -1119,6 +1173,31 @@ def test_deploy_creates_once_and_closes_the_site_before_an_update(deploy):
     assert result.returncode == 0, result.stderr
     # The site is closed and the data saved before the stack changes.
     assert log == ["host echo installed", "host quiesce.sh", "snapshot", "update-stack", "host setup.sh"]
+    assert list(volumes) == ["vol-1"]
+
+
+@posix
+def test_deploy_gives_the_host_the_email_domain(deploy, tmp_path):
+    host = tmp_path / "checkout"
+    (host / "deploy" / "aws" / "host").mkdir(parents=True)
+    (host / "deploy" / "aws" / "host" / "setup.sh").write_text(f'printf %s "$ALLOWED_EMAIL_DOMAIN" >"{host}/domain"\n', encoding="utf-8")
+    _stub(tmp_path, "git", "true")
+    result, _, _ = deploy(HOST_ROOT=str(host))
+    assert result.returncode == 0, result.stderr
+    assert (host / "domain").read_text(encoding="utf-8") == "corp.example"
+
+
+@posix
+@pytest.mark.parametrize("command", [("deploy.sh",), ("deploy.sh", "rollback", "snap-9"), ("restore.sh", "snap-1")])
+@pytest.mark.parametrize("domain", ["", "corp", "a@corp.example"])
+def test_a_bad_email_domain_stops_the_deploy_before_it_changes_anything(deploy, command, domain):
+    deploy()
+    deploy(script="backup.sh")
+    script, *arguments = command
+    result, log, volumes = deploy(*arguments, script=script, ALLOWED_EMAIL_DOMAIN=domain)
+    assert result.returncode != 0
+    assert "ALLOWED_EMAIL_DOMAIN" in result.stderr
+    assert log == []
     assert list(volumes) == ["vol-1"]
 
 
@@ -1166,7 +1245,7 @@ def test_host_checks_run_while_the_site_is_closed(deploy):
     result, log, _ = deploy("host", script="accept.sh")
     assert result.returncode == 0, result.stderr
     checks = "host bash /opt/deer-flow/deploy/aws/host/checks.sh"
-    assert log == [f"{checks} chat", f"{checks} sandbox", f"{checks} guard"]
+    assert log == [f"{checks} chat", f"{checks} sandbox", f"{checks} guard", f"{checks} register"]
 
     result, log, _ = deploy("host", script="accept.sh", FAIL_STEP=f"{checks[5:]} sandbox")
     assert result.returncode != 0
