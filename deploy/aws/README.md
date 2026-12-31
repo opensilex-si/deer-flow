@@ -181,12 +181,12 @@ aws ssm start-session --region us-east-1 \
   --parameters '{"portNumber":["8099"],"localPortNumber":["8099"]}'
 ```
 
-In a third terminal, save each file and only then delete it from the server:
+In a third terminal, fetch each file. The script saves it under
+`~/.deerflow-credentials`, readable only by you, and only then deletes the server
+copy:
 
 ```bash
-f=<file name>
-(umask 077; curl -fsS -o "$HOME/$f" "http://127.0.0.1:8099/$f") &&
-  curl -fsS -X DELETE "http://127.0.0.1:8099/$f"
+bash deploy/aws/fetch-credential.sh <file name>
 ```
 
 Stop both sessions with Ctrl-C. The password is in no command output and no

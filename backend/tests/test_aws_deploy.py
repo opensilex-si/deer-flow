@@ -373,6 +373,44 @@ def test_hand_over_serves_and_deletes_only_new_users_credential_files(tmp_path):
 
 
 @posix
+def test_fetch_credential_saves_a_private_copy_before_it_deletes_the_server_one(tmp_path):
+    spec = importlib.util.spec_from_file_location("hand_over", AWS / "host" / "hand_over.py")
+    hand_over = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hand_over)
+    server_home, mac_home = tmp_path / "server", tmp_path / "mac"
+    server_home.mkdir()
+    saved = mac_home / ".deerflow-credentials"
+    saved.mkdir(parents=True)
+    saved.chmod(0o755)
+    name = "user_initial_credentials_0f.txt"
+    (server_home / name).write_text("fixture\n", encoding="utf-8")
+    # A retry finds the file of an earlier try, readable by others.
+    (saved / name).write_text("stale\n", encoding="utf-8")
+    (saved / name).chmod(0o644)
+
+    with hand_over.serve(server_home, port=0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "HOME": str(mac_home), "HAND_OVER_PORT": str(server.server_port)}
+
+        def fetch(argument):
+            return subprocess.run(["bash", str(AWS / "fetch-credential.sh"), argument], env=env, capture_output=True, text=True, timeout=60)
+
+        result = fetch(name)
+        assert result.returncode == 0, result.stderr
+        assert (saved / name).read_text(encoding="utf-8") == "fixture\n"
+        assert (saved.stat().st_mode & 0o777, (saved / name).stat().st_mode & 0o777) == (0o700, 0o600)
+        assert not (server_home / name).exists()
+        assert "fixture" not in result.stdout + result.stderr
+
+        # A download that fails keeps the saved copy and leaves nothing behind.
+        assert fetch(name).returncode != 0
+        assert (saved / name).read_text(encoding="utf-8") == "fixture\n"
+        assert [path.name for path in saved.iterdir()] == [name]
+        assert fetch("../outside").returncode != 0
+        server.shutdown()
+
+
+@posix
 def test_start_guard_accepts_a_healthy_host(host):
     env, _, _ = host
     result = _host_script("start-guard.sh", env)
