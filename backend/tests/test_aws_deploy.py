@@ -1508,7 +1508,7 @@ def test_nginx_metadata_check_needs_a_working_probe(tmp_path, fault):
         "docker",
         """case "$*" in
 inspect*) echo 172.30.0.2 ;;
-*"127.0.0.1:2026/health"*) [ "$FAULT" != "nginx cannot run wget" ] ;;
+*"localhost:2026/health"*) [ "$FAULT" != "nginx cannot run wget" ] ;;
 *169.254.169.254*wget* | *wget*169.254.169.254*) [ "$FAULT" = "nginx reaches metadata" ] ;;
 esac""",
     )

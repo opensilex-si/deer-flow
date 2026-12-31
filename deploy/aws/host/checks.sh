@@ -35,7 +35,7 @@ sandbox)
     # shellcheck disable=SC2086
     gateway_python check_sandbox.py $targets
     # Positive control: without it a broken wget would look like a closed route.
-    docker exec deer-flow-nginx wget -q -T 5 -O /dev/null http://127.0.0.1:2026/health ||
+    docker exec deer-flow-nginx wget -q -T 5 -O /dev/null http://localhost:2026/health ||
         { echo "FAIL: the metadata probe does not work in the nginx container" >&2; exit 1; }
     if docker exec deer-flow-nginx wget -q -T 5 -O /dev/null http://169.254.169.254/latest/meta-data/ 2>/tmp/probe ||
         grep -q 'HTTP/' /tmp/probe; then
