@@ -26,7 +26,7 @@ import pytest
 import yaml
 from botocore.client import BaseClient
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -352,6 +352,84 @@ def test_claude_drops_a_thinking_block_whose_history_was_rewritten(tmp_path, mon
 
 
 # ── Start guard and connector config ────────────────────────────────────────
+
+
+def _signatures(request: dict) -> list[str]:
+    return [block["reasoningContent"]["reasoningText"]["signature"] for message in request["messages"] for block in message["content"] if "reasoningContent" in block]
+
+
+def _reasoning_models(monkeypatch, tmp_path):
+    """The rendered models, each answering with reasoning signed in its own name."""
+    sent = _requests_sent_to_bedrock(monkeypatch, tmp_path)
+    config = AppConfig.from_file(str(tmp_path / "config.yaml"))
+    names = {model.model: model.name for model in config.models}
+
+    def answer(client, operation, params):
+        sent.append(json.loads(json.dumps(params, default=str)))
+        name = names[params["modelId"]]
+        reasoning = {"text": "hm", "signature": f"signature-of-{name}"}
+        usage = {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}
+        if operation == "Converse":
+            content = [{"reasoningContent": {"reasoningText": reasoning}}, {"text": f"answer of {name}"}]
+            return {"output": {"message": {"role": "assistant", "content": content}}, "stopReason": "end_turn", "usage": usage, "metrics": {"latencyMs": 1}}
+        events = [
+            {"messageStart": {"role": "assistant"}},
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": reasoning["text"]}}}},
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": reasoning["signature"]}}}},
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+            {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": f"answer of {name}"}}},
+            {"contentBlockStop": {"contentBlockIndex": 1}},
+            {"messageStop": {"stopReason": "end_turn"}},
+            {"metadata": {"usage": usage, "metrics": {"latencyMs": 1}}},
+        ]
+        return {"stream": iter(events)}
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", answer)
+    for model in config.models:
+        model.request_admission = None  # its 20 requests a minute would stall the chat
+    set_app_config(config)
+    return sent, lambda name: create_chat_model(name, app_config=config, attach_tracing=False)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["invoked", "streamed"])
+@pytest.mark.parametrize("other", ["claude-haiku-5-5", "gpt-6.2-sol", "gpt-6.2-astra", "kimi-k3.1"])
+def test_a_switched_chat_sends_each_model_only_its_own_reasoning(tmp_path, monkeypatch, other, streamed):
+    sent, model = _reasoning_models(monkeypatch, tmp_path)
+    sonnet = "claude-sonnet-5-6"
+    checkpointer = InMemorySaver()
+    thread = {"configurable": {"thread_id": "t1"}}
+
+    def ask(name):
+        agent = create_agent(model=model(name), tools=[], checkpointer=checkpointer)
+        chat = {"messages": [HumanMessage(content=f"question for {name}")]}
+        if streamed:
+            list(agent.stream(chat, thread, stream_mode="messages"))
+        else:
+            agent.invoke(chat, thread)
+        return agent.get_state(thread).values["messages"]
+
+    first = ask(sonnet)[-1]
+    ask(other)
+    ask(other)
+    stored = ask(sonnet)
+
+    assert _signatures(sent[1]) == []
+    assert {"text": f"answer of {sonnet}"} in sent[1]["messages"][1]["content"]
+    assert _signatures(sent[2]) == [f"signature-of-{other}"]
+    assert _signatures(sent[3]) == [f"signature-of-{sonnet}"]
+    assert stored[1] == first
+
+
+@pytest.mark.parametrize(("name", "kept"), [("claude-sonnet-5-6", True), ("gpt-6.2-sol", False), ("gpt-6.2-astra", False), ("kimi-k3.1", False)])
+def test_reasoning_with_no_recorded_model_goes_to_claude_only(tmp_path, monkeypatch, name, kept):
+    sent, model = _reasoning_models(monkeypatch, tmp_path)
+    thinking = {"type": "reasoning_content", "reasoning_content": {"text": "hm", "signature": "signature-of-no-record"}}
+    history = [HumanMessage(content="hi"), AIMessage(content=[thinking, {"type": "text", "text": "hello"}]), HumanMessage(content="more")]
+
+    model(name).invoke(history)
+
+    assert _signatures(sent[0]) == (["signature-of-no-record"] if kept else [])
+    assert history[1].content[0] == thinking
 
 
 def _stub(directory: Path, name: str, body: str) -> None:
