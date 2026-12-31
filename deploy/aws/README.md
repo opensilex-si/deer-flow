@@ -147,6 +147,57 @@ Owner steps need the owner identity, for example CloudShell or
 
 If a check fails after step 9, delete the DNS record.
 
+## Add a user
+
+Self-registration is closed. The first admin is still created at `/setup` on an
+empty database. After that, the owner adds users on the host, one address per
+run. The command accepts only the `ALLOWED_EMAIL_DOMAIN` of `site.env`, creates a
+regular user and never prints the password. A changed domain reaches the host with
+the next deploy.
+
+```bash
+aws ssm start-session --region us-east-1 --target <instance id>
+# then, in that session:
+sudo docker exec -w /app/backend -e PYTHONPATH=. deer-flow-gateway \
+  .venv/bin/python -m app.gateway.auth.create_user --email <name>@<domain>
+```
+
+Each run prints the name of a file that holds that user's temporary password. A
+refused address changes nothing, and an address that already exists keeps its
+password. Note the file names.
+
+**Copy the files to your Mac.** In the same session on the host, serve them on
+the loopback address:
+
+```bash
+sudo python3 /opt/deer-flow/deploy/aws/host/hand_over.py
+```
+
+In a second terminal on the Mac, forward the port:
+
+```bash
+aws ssm start-session --region us-east-1 \
+  --target <instance id> --document-name AWS-StartPortForwardingSession \
+  --parameters '{"portNumber":["8099"],"localPortNumber":["8099"]}'
+```
+
+In a third terminal, save each file and only then delete it from the server:
+
+```bash
+f=<file name>
+(umask 077; curl -fsS -o "$HOME/$f" "http://127.0.0.1:8099/$f") &&
+  curl -fsS -X DELETE "http://127.0.0.1:8099/$f"
+```
+
+Stop both sessions with Ctrl-C. The password is in no command output and no
+server log. Give each user their password over a private channel, then delete
+your copy. Do not use `cat` or `ssm send-command` on these files, because a
+session log or the command history can store what they print. Volume snapshots
+keep a file while it exists on the server.
+
+At first sign-in the user must choose a new password. Until then the account can
+do nothing else. A user can change their email only to an allowed domain.
+
 ## Update
 
 An update first plans the change, and refuses one that would replace the

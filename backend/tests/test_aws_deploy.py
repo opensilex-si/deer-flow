@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import importlib.util
 import json
 import os
@@ -311,6 +312,38 @@ def test_the_registration_check_passes_only_on_a_refusal(tmp_path, status, code,
     assert (result.returncode == 0) is passes, result.stderr
     # An existing address: a site that is still open cannot create an account from it.
     assert [(path, body["email"]) for path, body in received] == [("/api/v1/auth/register", "boss@example.test")]
+
+
+def test_hand_over_serves_and_deletes_only_new_users_credential_files(tmp_path):
+    spec = importlib.util.spec_from_file_location("hand_over", AWS / "host" / "hand_over.py")
+    hand_over = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hand_over)
+    home = tmp_path / "home"
+    home.mkdir()
+    wanted = home / "user_initial_credentials_00ff.txt"
+    wanted.write_text("password: fake\n", encoding="utf-8")
+    for other in (".jwt_secret", "admin_initial_credentials.txt"):
+        (home / other).write_text("keep", encoding="utf-8")
+    (home / "user_initial_credentials_aa.txt").symlink_to(home / ".jwt_secret")
+
+    with hand_over.serve(home, port=0) as server:
+        assert server.server_address[0] == "127.0.0.1"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def status(method, path):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=30)
+            connection.request(method, path)
+            response = connection.getresponse()
+            return response.status, response.read()
+
+        for path in ("/", "/.jwt_secret", "/admin_initial_credentials.txt", "/user_initial_credentials_aa.txt", "/../home/.jwt_secret"):
+            assert (status("GET", path)[0], status("DELETE", path)[0]) == (404, 404), path
+        assert status("GET", f"/{wanted.name}") == (200, b"password: fake\n")
+        assert wanted.exists()
+        assert status("DELETE", f"/{wanted.name}")[0] == 204
+        server.shutdown()
+    assert not wanted.exists()
+    assert sorted(path.name for path in home.iterdir()) == [".jwt_secret", "admin_initial_credentials.txt", "user_initial_credentials_aa.txt"]
 
 
 @posix
