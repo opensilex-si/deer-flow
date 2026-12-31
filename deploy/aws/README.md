@@ -222,9 +222,10 @@ above the cap, the cutoff stays. To change the cap, run `bootstrap-iam.sh` with 
 
 ## Instance size
 
-`INSTANCE_TYPE` takes any arm64 type. Changing it on a running stack stops and
-starts the instance, and does not replace it. The prices here are for the
-default.
+`INSTANCE_TYPE` takes any arm64 type. Set it before the first deployment. On an
+existing stack, CloudFormation can report that a change of type might replace
+the instance, and `deploy.sh` then refuses the update. A resize of an existing
+stack is not tested. The prices here are for the default.
 
 For 4 vCPU and 16 GB, for example `t4g.xlarge` (about $98 a month on demand),
 set `sandbox.replicas: 2` in `config.overlay.yaml`. Each sandbox may use 2 CPUs

@@ -14,7 +14,10 @@ volume=$(data_volume "$STACK")
 if [ -n "$volume" ]; then
     if [ "$state" != absent ]; then
         instance=$(stack_output "$STACK" InstanceId)
-        run_on_host "$instance" "DROP_RUNS=${DROP_RUNS:-0} bash /opt/deer-flow/deploy/aws/host/quiesce.sh && sync"
+        # A setup that failed before the checkout left nothing to stop.
+        run_on_host "$instance" "q=/opt/deer-flow/deploy/aws/host/quiesce.sh
+[ ! -f \$q ] || DROP_RUNS=${DROP_RUNS:-0} bash \$q
+sync"
     fi
     # Assigned first: `set -e` ignores a failure inside an argument to echo.
     snapshot=$(snapshot_data_volume "$volume" "deerflow final")

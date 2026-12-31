@@ -15,6 +15,9 @@ die() {
     exit 1
 }
 
+# Never taken from the environment.
+ACCOUNT_CHECKED=""
+
 require_account() {
     [ -z "${ACCOUNT_CHECKED:-}" ] || return 0
     [[ ${EXPECTED_ACCOUNT_ID:-} =~ ^[0-9]{12}$ ]] || die "set EXPECTED_ACCOUNT_ID, the 12 digit id of the account to change"

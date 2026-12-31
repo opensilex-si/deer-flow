@@ -330,7 +330,7 @@ def test_remote_command_reports_the_exit_code_of_the_script(tmp_path, exit_code)
 
 # A stateful stand-in for the AWS CLI calls that the operator scripts make.
 FAKE_AWS = """
-import base64, json, os, re, sys
+import base64, json, os, re, subprocess, sys
 from pathlib import Path
 
 path = Path(os.environ["FAKE_STATE"])
@@ -500,7 +500,11 @@ elif op == "ssm start-session":
         out = "".join(f"MODEL {name} {'denied' if denies else 'answers'}\\n" for name in ("sonnet", "haiku"))
         if state["threshold"] < 1:
             state["deny"], state["alarm"] = True, "ALARM"
-    out += "DEERFLOW_RC=" + ("1" if step == os.environ.get("FAIL_STEP") else "0")
+    failed = step == os.environ.get("FAIL_STEP")
+    if os.environ.get("NO_REPO"):
+        # A host whose setup never got to the checkout. Its script really runs.
+        failed = subprocess.run(["bash", "-euc", script], capture_output=True).returncode != 0
+    out += "DEERFLOW_RC=" + ("1" if failed else "0")
 elif op.split()[1] in ("describe-vpcs", "describe-subnets", "describe-instances", "get-parameter"):
     out = "x"
 elif args[1] != "wait":
@@ -699,6 +703,15 @@ def test_teardown_keeps_the_volume_unless_every_lookup_and_the_snapshot_hold(dep
 
 
 @posix
+@pytest.mark.skipif(Path("/opt/deer-flow").exists(), reason="the script would reach a real checkout")
+def test_teardown_removes_a_host_that_never_got_the_code(deploy):
+    deploy()
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow", NO_REPO="1")
+    assert result.returncode == 0, result.stderr
+    assert "delete-volume vol-1" in log and volumes == {}
+
+
+@posix
 def test_restore_refuses_a_clone_it_did_not_create(deploy, tmp_path):
     deploy()
     deploy(script="backup.sh")
@@ -832,7 +845,7 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy):
 
 
 @posix
-@pytest.mark.parametrize("account", [{"FAKE_ACCOUNT": "999999999999"}, {"EXPECTED_ACCOUNT_ID": ""}])
+@pytest.mark.parametrize("account", [{"FAKE_ACCOUNT": "999999999999"}, {"EXPECTED_ACCOUNT_ID": ""}, {"FAKE_ACCOUNT": "999999999999", "ACCOUNT_CHECKED": "1"}])
 @pytest.mark.parametrize(
     ("script", "arguments"),
     [
