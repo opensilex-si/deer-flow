@@ -61,5 +61,8 @@ docker build -q -t deer-flow-sandbox-network-proxy:local -f "$REPO/docker/sandbo
 docker pull -q "$(python3 -c 'import yaml; print(yaml.safe_load(open("/data/config/config.yaml"))["sandbox"]["image"])')"
 export REPO
 bash "$REPO/deploy/aws/host/compose.sh"
-curl -fsS --retry 30 --retry-delay 5 --retry-all-errors http://127.0.0.1:2026/health/ready >/dev/null
-echo "DeerFlow is up on 127.0.0.1:2026"
+# `localhost`, because nginx redirects a GET for 127.0.0.1 and curl -f accepts
+# the redirect without reaching the gateway.
+status=$(curl -fsS --retry 30 --retry-delay 5 --retry-all-errors -o /dev/null -w '%{http_code}' http://localhost:2026/health/ready)
+[ "$status" = 200 ] || { echo "the gateway is not ready: HTTP $status" >&2; exit 1; }
+echo "DeerFlow is up on localhost:2026"

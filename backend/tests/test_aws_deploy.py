@@ -169,6 +169,17 @@ def _stub(directory: Path, name: str, body: str) -> None:
     path.chmod(0o755)
 
 
+# curl against the stack's own nginx. It redirects a GET for 127.0.0.1 to
+# localhost, and curl -f without -L counts that 301 as success.
+NGINX_CURL = """
+case "$*" in
+*//127.0.0.1:2026/*) code=301 body='<html>301 Moved Permanently</html>' ;;
+*) code=${GATEWAY_STATUS:-200} body=$SETUP_STATUS ;;
+esac
+case "$*" in *http_code*) printf '%s' "$code" ;; *) echo "$body" ;; esac
+"""
+
+
 @pytest.fixture
 def host(tmp_path):
     """A healthy host: mounted data volume, one admin, app up, Access required."""
@@ -183,7 +194,7 @@ def host(tmp_path):
         db.execute("insert into users values ('admin')")
     _stub(bin_dir, "python3", f'exec "{sys.executable}" "$@"')
     _stub(bin_dir, "mountpoint", '[ "$MOUNTED" = 1 ]')
-    _stub(bin_dir, "curl", 'echo "$SETUP_STATUS"')
+    _stub(bin_dir, "curl", NGINX_CURL)
     _stub(bin_dir, "sleep", "true")
     _stub(bin_dir, "aws", 'while [ "$1" != --name ]; do shift; done; name=${2#/deerflow/}; [ "$name" = "$EMPTY" ] || echo "value-$name"')
     env = {
@@ -261,6 +272,19 @@ def test_connector_config_refuses_an_empty_parameter(host):
     result = _host_script("cloudflared-config.sh", env)
     assert result.returncode == 1
     assert not Path(env["TUNNEL_CONFIG"]).exists()
+
+
+@posix
+@pytest.mark.parametrize(("status", "up"), [("200", True), ("204", False), ("301", False)])
+def test_setup_reports_up_only_when_the_gateway_answers_200(tmp_path, status, up):
+    (tmp_path / "deploy" / "aws" / "host").mkdir(parents=True)
+    (tmp_path / "deploy" / "aws" / "host" / "compose.sh").write_text("true\n", encoding="utf-8")
+    _stub(tmp_path, "curl", NGINX_CURL)
+    # The end of setup.sh, from the start of the stack. The rest installs packages.
+    tail = (AWS / "host" / "setup.sh").read_text(encoding="utf-8").partition("\nexport REPO\n")[2]
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "REPO": str(tmp_path), "GATEWAY_STATUS": status, "SETUP_STATUS": ""}
+    result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + tail], env=env, capture_output=True, text=True, timeout=60)
+    assert (result.returncode == 0, "DeerFlow is up" in result.stdout) == (up, up), result.stderr
 
 
 # ── IAM policies ────────────────────────────────────────────────────────────
@@ -1280,11 +1304,17 @@ def test_reboot_check_fails_on_a_broken_target(deploy, broken):
 
 @contextlib.contextmanager
 def _http(respond):
-    """Serve `respond(path, body) -> (status, headers, bytes)` for POST."""
+    """Serve `respond(path, body, headers) -> (status, headers, bytes)`; a GET has no body."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            status, headers, body = respond(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]) or 0) or b"{}"), self.headers)
+            self._reply(json.loads(self.rfile.read(int(self.headers["Content-Length"]) or 0) or b"{}"))
+
+        def do_GET(self):
+            self._reply(None)
+
+        def _reply(self, request):
+            status, headers, body = respond(self.path, request, self.headers)
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, value)
@@ -1328,10 +1358,13 @@ def _gateway_stream(fault):
         assert headers["X-CSRF-Token"] and headers["X-CSRF-Token"] in headers["Cookie"]
         if path == "/api/threads":
             return 200, {"Content-Type": "application/json"}, b'{"thread_id": "t1"}'
+        if path == "/api/threads/t1/runs/r1":
+            run = {"status": "error", "error": REFUSAL} if fault == "model refused" else {"status": "success"}
+            return 200, {"Content-Type": "application/json"}, json.dumps(run).encode()
         prompt = body["input"]["messages"][0]["content"]
         nonce = re.search(r"echo (\w+)-", prompt)[1]
         tool = {"type": "tool", "content": f"{nonce}-42", "status": "success"}
-        if fault == "no tool call":
+        if fault in ("no tool call", "model refused"):
             tool = None
         elif fault == "tool error":
             tool["status"] = "error"
@@ -1346,16 +1379,22 @@ def _gateway_stream(fault):
         if fault != "stream cut":
             events.append(("end", None))
         stream = "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events)
-        return 200, {"Content-Type": "text/event-stream"}, stream.encode()
+        return 200, {"Content-Type": "text/event-stream", "Content-Location": "/api/threads/t1/runs/r1"}, stream.encode()
 
     return respond
 
 
-@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "run error", "stream cut", "direct call allowed"])
+# A refused model call ends the run in error and sends no `error` frame.
+REFUSAL = "ValidationException: tools.8 is refused"
+
+
+@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "run error", "model refused", "stream cut", "direct call allowed"])
 def test_chat_check(fault):
     with _http(_gateway_stream(fault)) as url:
         result = _container_script("check_chat.py", ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
     assert (result.returncode == 0) is (fault is None), result.stdout + result.stderr
+    if fault == "model refused":
+        assert f"the run failed: error: {REFUSAL}" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize(

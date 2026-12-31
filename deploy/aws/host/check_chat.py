@@ -22,8 +22,9 @@ HEADERS = {
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def post(path: str, body: dict):
-    return opener.open(urllib.request.Request(ORIGIN + path, data=json.dumps(body).encode(), headers=HEADERS), timeout=600)
+def send(path: str, body: dict | None = None):
+    data = None if body is None else json.dumps(body).encode()
+    return opener.open(urllib.request.Request(ORIGIN + path, data=data, headers=HEADERS), timeout=600)
 
 
 def events(stream):
@@ -43,7 +44,7 @@ def text(content) -> str:
 
 
 for model in ("claude-sonnet-5-6", "claude-haiku-5-5"):
-    with post("/api/threads", {}) as response:
+    with send("/api/threads", {}) as response:
         thread = json.load(response)["thread_id"]
     nonce = "accept" + secrets.token_hex(4)
     body = {
@@ -54,7 +55,8 @@ for model in ("claude-sonnet-5-6", "claude-haiku-5-5"):
         "on_disconnect": "cancel",
     }
     seen, chunks, ran = [], {}, False
-    with post(f"/api/threads/{thread}/runs/stream", body) as stream:
+    with send(f"/api/threads/{thread}/runs/stream", body) as stream:
+        run_url = stream.headers["Content-Location"]
         for name, data in events(stream):
             seen.append(name)
             if name != "messages":
@@ -65,7 +67,10 @@ for model in ("claude-sonnet-5-6", "claude-haiku-5-5"):
                 ran = ran or (message.get("status") != "error" and f"{nonce}-42" in text(message.get("content")))
             elif message.get("type") == "AIMessageChunk" and text(message.get("content")):
                 chunks[message["id"]] = chunks.get(message["id"], 0) + 1
-    assert "error" not in seen, f"{model}: the run failed"
+    # A refused model call ends the run in error with no `error` frame.
+    with send(run_url) as response:
+        run = json.load(response)
+    assert run["status"] == "success" and "error" not in seen, f"{model}: the run failed: {run['status']}: {run.get('error')}"
     assert "end" in seen, f"{model}: the stream did not end"
     assert ran, f"{model}: no successful tool call"
     assert max(chunks.values(), default=0) >= 2, f"{model}: the answer did not arrive in pieces"

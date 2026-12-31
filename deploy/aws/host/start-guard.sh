@@ -5,7 +5,8 @@
 set -euo pipefail
 
 DATA_DIR=${DATA_DIR:-/data}
-ORIGIN=${ORIGIN:-http://127.0.0.1:2026}
+# `localhost`, because nginx redirects a GET for 127.0.0.1.
+ORIGIN=${ORIGIN:-http://localhost:2026}
 TUNNEL_CONFIG=${TUNNEL_CONFIG:-/run/cloudflared/config.yml}
 WAIT_ATTEMPTS=${WAIT_ATTEMPTS:-60}
 
