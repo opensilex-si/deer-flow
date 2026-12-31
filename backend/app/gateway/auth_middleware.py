@@ -60,6 +60,10 @@ _PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
     }
 )
 
+# All that an account with ``needs_setup`` (a temporary password) may call,
+# besides the public paths.
+_SETUP_PATHS: frozenset[str] = frozenset({"/api/v1/auth/me", "/api/v1/auth/change-password"})
+
 
 def _is_public(path: str, method: str = "GET") -> bool:
     # A share token grants only these reads. Forks and any future write routes
@@ -214,6 +218,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         message="Authentication required",
                     ).model_dump()
                 },
+            )
+
+        if auth_source in {AUTH_SOURCE_SESSION, AUTH_SOURCE_PAT} and getattr(user, "needs_setup", False) and get_request_route_path(request).rstrip("/") not in _SETUP_PATHS:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": AuthErrorResponse(code=AuthErrorCode.SETUP_REQUIRED, message="Choose your own password first").model_dump()},
             )
 
         # Browser extension pages are bound to the account that loaded their

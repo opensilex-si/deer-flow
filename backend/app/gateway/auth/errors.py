@@ -23,6 +23,8 @@ class AuthErrorCode(StrEnum):
     SYSTEM_ALREADY_INITIALIZED = "system_already_initialized"
     REGISTRATION_DISABLED = "registration_disabled"
     ACCOUNT_DISABLED = "account_disabled"
+    SETUP_REQUIRED = "setup_required"
+    EMAIL_DOMAIN_NOT_ALLOWED = "email_domain_not_allowed"
 
 
 class TokenError(StrEnum):

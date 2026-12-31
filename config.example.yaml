@@ -3999,6 +3999,7 @@ authorization:
 #     # With registration closed, an operator adds users on the server:
 #     #   python -m app.gateway.auth.create_user --email someone@example.com
 #     # Only these exact domains are accepted; empty refuses every address.
+#     # When set, an account can also change its email only to one of them.
 #     allowed_email_domains: []
 #     # Login throttling per client IP. The client IP is X-Real-IP from a
 #     # proxy listed in AUTH_TRUSTED_PROXIES (the Docker stack trusts its

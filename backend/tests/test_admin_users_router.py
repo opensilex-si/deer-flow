@@ -450,6 +450,12 @@ def test_langgraph_authenticate_rejects_suspended_session():
             assert exc_info.value.status_code == 401
             assert "disabled" in str(exc_info.value.detail).lower()
 
+            temporary = await repo.create_user(User(email="new@example.com", system_role="user", needs_setup=True))
+            token = create_access_token(str(temporary.id), token_version=temporary.token_version)
+            with pytest.raises(langgraph_auth.Auth.exceptions.HTTPException) as exc_info:
+                await langgraph_auth.authenticate(NS_stub_request(token))
+            assert exc_info.value.status_code == 403
+
         def NS_stub_request(token_value):
             from types import SimpleNamespace as NS
 
@@ -496,6 +502,10 @@ def test_browser_ws_authenticator_rejects_suspended_session():
 
             await repo.set_disabled(str(user.id), True)
             assert await _authenticate_ws(websocket) is None
+
+            temporary = await repo.create_user(User(email="new@example.com", system_role="user", needs_setup=True))
+            token = create_access_token(str(temporary.id), token_version=temporary.token_version)
+            assert await _authenticate_ws(NS(cookies={"access_token": token}, headers={})) is None
 
         try:
             asyncio.run(_run())

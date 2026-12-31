@@ -127,6 +127,8 @@ enum UserScope:
 - `token_version += 1`，使旧 JWT 立即失效。
 - 重新签发 cookie。
 - 如果 `needs_setup=true` 且传了 `new_email`，则更新邮箱并清除 `needs_setup`。
+- 如果 `needs_setup=true`，新密码与当前（临时）密码相同时返回 `400`。
+- `auth.local.allowed_email_domains` 非空时，改成列表外域名的邮箱返回 `400` `email_domain_not_allowed`。保留原邮箱总是允许。
 - `new_email` 已被其他账号使用时返回 `400` `email_already_exists`，不做任何修改；请求进行期间被并发注册的邮箱同样如此。
 
 `python -m app.gateway.auth.reset_admin` 会：
@@ -146,7 +148,9 @@ enum UserScope:
 - 邮箱已存在时拒绝执行，原账号不变。
 - 随机初始密码写入单独的 `0600` 文件 `.deer-flow/user_initial_credentials_<随机串>.txt`，账号带 `needs_setup=true`。
 
-域名限制只作用于这条命令。首个管理员、SSO 和改邮箱接口不读这个列表。
+域名列表只约束这条命令和改邮箱。注册、登录、首个管理员和 SSO 不读这个列表。
+
+`needs_setup=true` 的账号只能访问公开路径、`/api/v1/auth/me` 和 `/api/v1/auth/change-password`。其他 HTTP 请求返回 `403` `setup_required`，WebSocket 流和独立 LangGraph Server 的认证同样拒绝。
 
 ## HTTP 认证边界
 

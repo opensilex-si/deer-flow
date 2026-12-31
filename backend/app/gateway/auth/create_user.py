@@ -22,19 +22,12 @@ from app.gateway.auth.local_provider import LocalAuthProvider
 from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
 
 
-def _domain_allowed(email: str, allowed: list[str]) -> bool:
-    domain = email.rpartition("@")[2]
-    # ASCII only: lowercasing maps a few other characters onto ASCII letters.
-    return domain.isascii() and domain.lower() in {entry.strip().lower() for entry in allowed}
-
-
 async def _run(email: str) -> int:
     from deerflow.config import get_app_config
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 
     config = get_app_config()
-    allowed = config.auth.local.allowed_email_domains
-    if not allowed:
+    if not config.auth.local.allowed_email_domains:
         print("Error: auth.local.allowed_email_domains is empty, so no user can be added.", file=sys.stderr)
         return 1
     try:
@@ -42,7 +35,7 @@ async def _run(email: str) -> int:
     except ValidationError:
         print(f"Error: '{email}' is not an email address.", file=sys.stderr)
         return 1
-    if not _domain_allowed(email, allowed):
+    if not config.auth.local.allows_email(email):
         print(f"Error: the domain of '{email}' is not in auth.local.allowed_email_domains.", file=sys.stderr)
         return 1
 

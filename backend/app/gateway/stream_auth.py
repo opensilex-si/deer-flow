@@ -37,7 +37,7 @@ async def _authenticate_ws(websocket: WebSocket) -> User | SimpleNamespace | Non
         payload = decode_token(access_token)
         if not isinstance(payload, TokenError):
             user = await get_local_provider().get_user(payload.sub)
-            if user is not None and validate_resolved_session_user(user, payload) is None:
+            if user is not None and not user.needs_setup and validate_resolved_session_user(user, payload) is None:
                 return user
     if is_auth_disabled():
         return get_auth_disabled_user()

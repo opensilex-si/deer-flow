@@ -79,18 +79,35 @@ def test_with_registration_closed_the_operator_adds_users(site):
         client, first = _login(app, values["email"], values["password"])
         assert first.status_code == 200 and first.json()["needs_setup"] is True
         assert client.get("/api/v1/auth/me").json()["system_role"] == "user"
-        changed = client.post(
-            "/api/v1/auth/change-password",
-            json={"current_password": values["password"], "new_password": "An0ther!Pass99", "new_email": values["email"]},
-            headers={"X-CSRF-Token": client.cookies["csrf_token"]},
-        )
+        # Nothing else works on the temporary password.
+        blocked = client.get("/api/models")
+        assert (blocked.status_code, blocked.json()["detail"]["code"]) == (403, "setup_required")
+
+        def change(new_password: str, new_email: str):
+            body = {"current_password": values["password"], "new_password": new_password, "new_email": new_email}
+            return client.post("/api/v1/auth/change-password", json=body, headers={"X-CSRF-Token": client.cookies["csrf_token"]})
+
+        assert change(values["password"], values["email"]).status_code == 400
+        moved = change("An0ther!Pass99", "colleague@example.com")
+        assert (moved.status_code, moved.json()["detail"]["code"]) == (400, "email_domain_not_allowed")
+        assert client.get("/api/v1/auth/me").json()["needs_setup"] is True
+        changed = change("An0ther!Pass99", values["email"])
         assert changed.status_code == 200, changed.text
+        assert client.get("/api/models").status_code == 200
+        assert _login(app, values["email"], values["password"])[1].status_code == 401
 
         again = _command("colleague@corp.example")
         assert again.returncode == 1 and "already exists" in again.stderr
         assert list((site / "home").glob("user_initial_credentials_*.txt")) == [credentials]
         kept = _login(app, values["email"], "An0ther!Pass99")[1]
         assert kept.status_code == 200 and kept.json()["needs_setup"] is False
+
+        assert [_command(email).returncode for email in ("second@corp.example", "stranger@example.com", "third@corp.example")] == [0, 1, 0]
+        files = (site / "home").glob("user_initial_credentials_*.txt")
+        issued = [dict(line.split(": ", 1) for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(("email: ", "password: "))) for path in files if path != credentials]
+        assert sorted(entry["email"] for entry in issued) == ["second@corp.example", "third@corp.example"]
+        assert [_login(app, entry["email"], entry["password"])[1].status_code for entry in issued] == [200, 200]
+        assert _login(app, values["email"], "An0ther!Pass99")[1].status_code == 200
     finally:
         deps._cached_local_provider = deps._cached_repo = None
         _SETUP_STATUS_CACHE.clear()

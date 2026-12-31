@@ -294,6 +294,8 @@ async def authenticate(request):
             status_code=401,
             detail="Token revoked (password changed)" if failure is AuthErrorCode.TOKEN_INVALID else "Account disabled",
         )
+    if user.needs_setup:
+        raise Auth.exceptions.HTTPException(status_code=403, detail="Choose your own password first")
 
     return payload.sub
 

@@ -116,10 +116,17 @@ class LocalAuthConfig(BaseModel):
     allowed_email_domains: list[str] = Field(
         default_factory=list,
         description=(
-            "Email domains that `python -m app.gateway.auth.create_user` accepts, compared exactly and without regard to case "
-            "(a subdomain is a different domain). Empty means the command refuses to run. No other sign-in path reads this list."
+            "Email domains that `python -m app.gateway.auth.create_user` accepts and that an account may change its email to, "
+            "compared exactly and without regard to case (a subdomain is a different domain). Empty means the command refuses to "
+            "run and email changes are not limited. Registration, login and admin setup do not read this list."
         ),
     )
+
+    def allows_email(self, email: str) -> bool:
+        domain = email.rpartition("@")[2]
+        # ASCII only: lowercasing maps a few other characters onto ASCII letters.
+        return domain.isascii() and domain.lower() in {entry.strip().lower() for entry in self.allowed_email_domains}
+
     max_login_attempts: int = Field(
         default=5,
         ge=2,

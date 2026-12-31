@@ -485,6 +485,17 @@ def _local_registration_enabled() -> bool:
         return True
 
 
+def _email_change_allowed(email: str) -> bool:
+    """Whether ``auth.local.allowed_email_domains``, when set, admits a new account email."""
+    from deerflow.config.app_config import get_app_config
+
+    try:
+        local = get_app_config().auth.local
+    except FileNotFoundError:
+        return True
+    return not local.allowed_email_domains or local.allows_email(email)
+
+
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def register(request: Request, response: Response, body: RegisterRequest):
     """Register a new user account (always 'user' role).
@@ -562,10 +573,16 @@ async def change_password(request: Request, response: Response, body: ChangePass
     if not await verify_password_async(body.current_password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Current password is incorrect").model_dump())
 
+    if user.needs_setup and body.new_password == body.current_password:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Choose a password different from the temporary one").model_dump())
+
     provider = get_local_provider()
 
     # Update email if provided
     if body.new_email is not None:
+        # Keeping the current address is always allowed, whatever its domain.
+        if body.new_email.lower() != user.email.lower() and not await asyncio.to_thread(_email_change_allowed, body.new_email):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.EMAIL_DOMAIN_NOT_ALLOWED, message="That email domain is not allowed").model_dump())
         existing = await provider.get_user_by_email(body.new_email)
         if existing and str(existing.id) != str(user.id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.EMAIL_ALREADY_EXISTS, message="Email already in use").model_dump())
