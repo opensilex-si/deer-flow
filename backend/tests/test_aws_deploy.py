@@ -77,6 +77,8 @@ def test_both_bedrock_models_construct_offline_with_shared_admission(tmp_path, m
     # The library does not know Haiku 5.5 and would turn its streaming off.
     assert [model.disable_streaming for model in models] == [False, False]
     assert config.sandbox.network.mode == "allowlist"
+    # Each sandbox may use 2 CPUs and 2 GB, on hosts with 4 or 8 vCPU.
+    assert config.sandbox.replicas == 2
     assert "@sha256:" in config.sandbox.image
 
 
@@ -333,6 +335,8 @@ FAKE_AWS = """
 import base64, json, os, re, subprocess, sys
 from pathlib import Path
 
+import jmespath
+
 path = Path(os.environ["FAKE_STATE"])
 state = json.loads(path.read_text()) if path.exists() else {"stacks": [], "volumes": {}, "log": []}
 for key, value in (("snapshots", {}), ("owner", "deerflow"), ("deny", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1)):
@@ -369,11 +373,38 @@ elif op == "cloudformation describe-stacks":
 elif op == "cloudformation create-stack":
     state["log"].append(args[1])
     state["stacks"].append(option("--stack-name"))
-elif op in ("cloudformation create-change-set", "cloudformation delete-change-set"):
+elif op == "cloudformation create-change-set":
+    state["change"] = args
+elif op == "cloudformation delete-change-set":
     pass
 elif op == "cloudformation describe-change-set":
     if "Changes" in query:
-        out = "Instance" if os.environ.get("REPLACES") else ""
+        # The real query runs against the shape DescribeChangeSet returns.
+        def detail(name, recreation, evaluation="Static"):
+            return {"Evaluation": evaluation, "Target": {"Attribute": "Properties", "Name": name, "RequiresRecreation": recreation}}
+
+        resize = [detail("InstanceType", "Conditionally"), detail("InstanceType", "Conditionally", "Dynamic")]
+        scenarios = {
+            "": None,
+            "resize": ("Modify", "Conditional", resize),
+            "replaced": ("Modify", "True", resize),
+            "new image": ("Modify", "True", [*resize, detail("ImageId", "Always")]),
+            "image not yet known": ("Modify", "Conditional", [*resize, detail("ImageId", "Always", "Dynamic")]),
+            "user data too": ("Modify", "Conditional", [*resize, detail("UserData", "Conditionally")]),
+            "no details": ("Modify", "Conditional", []),
+            "removed": ("Remove", None, []),
+        }
+        kind = os.environ.get("CHANGE", "")
+        if not kind and any("ParameterValue=t4g" in arg for arg in state["change"]):
+            kind = "resize"
+        changes = []
+        if scenarios[kind]:
+            action, replacement, details = scenarios[kind]
+            resource = {"Action": action, "ResourceType": "AWS::EC2::Instance", "LogicalResourceId": "Instance", "Details": details}
+            if replacement:
+                resource["Replacement"] = replacement
+            changes.append({"ResourceChange": resource})
+        out = "\t".join(jmespath.search(query, {"Changes": changes}))
     elif os.environ.get("NO_CHANGES"):
         out = "FAILED\\tThe submitted information didn't contain changes."
     else:
@@ -388,6 +419,10 @@ elif op == "cloudformation delete-stack":
             value["instance"] = None
 elif op == "ec2 modify-instance-attribute":
     pass
+elif op == "ec2 describe-instances" and "RootDeviceType" in query:
+    out = "\t".join([state.get("power", "running"), "ebs", "arm64", state.get("type", "c7g.2xlarge")])
+elif op == "ec2 describe-instance-types":
+    out = "x86_64" if option("--instance-types").startswith("c7i") else "arm64"
 elif op == "ec2 describe-instances" and "State.Name" in query:
     out = state.get("power", "running")
 elif op == "ec2 describe-instances" and "PublicIpAddress" in query:
@@ -483,7 +518,7 @@ elif op == "logs filter-log-events":
 elif op == "ssm start-session":
     encoded = re.search(r"echo (\\S+) \\| base64", option("--parameters"))[1]
     script = base64.b64decode(encoded).decode()
-    names = ("boot_id", "is-active deerflow-cloudflared", "restore_marker.py", "check_ingress.py", "echo installed", "quiesce.sh", "setup.sh", "umount", "VALUE")
+    names = ("boot_id", "checks.sh resume", "is-active deerflow-cloudflared", "restore_marker.py", "check_ingress.py", "echo installed", "quiesce.sh", "setup.sh", "umount", "VALUE")
     step = next((name for name in names if name in script), script)
     if step == "boot_id":
         out = f"BOOT {state['boot']}\\n"
@@ -651,7 +686,7 @@ def test_pause_drains_before_stopping_and_resume_checks_the_host(deploy):
 
     result, log, _ = deploy("resume", script="pause.sh")
     assert result.returncode == 0, result.stderr
-    assert log == ["start-instances", "host bash /opt/deer-flow/deploy/aws/host/checks.sh resume"]
+    assert log == ["start-instances", "host checks.sh resume"]
 
 
 @posix
@@ -754,10 +789,81 @@ def test_a_malformed_ref_changes_nothing(deploy, ref):
 @posix
 def test_an_update_that_would_replace_the_instance_is_refused_before_anything_stops(deploy):
     deploy()
-    result, log, _ = deploy(REPLACES="1")
+    result, log, _ = deploy(CHANGE="replaced")
     assert result.returncode != 0
     assert "replace" in result.stderr
     assert log == []
+
+
+@posix
+def test_a_resize_closes_snapshots_changes_only_the_type_and_reopens(deploy):
+    deploy()
+    result, log, volumes = deploy("resize", "t4g.xlarge")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log == ["host quiesce.sh", "snapshot", "update-stack", "host checks.sh resume"]
+    assert list(volumes) == ["vol-1"]
+    change = deploy.read()["change"]
+    assert "--use-previous-template" in change
+    assert "ParameterKey=AmiId,UsePreviousValue=true" in change
+    assert "ParameterKey=InstanceType,ParameterValue=t4g.xlarge" in change
+
+
+@posix
+@pytest.mark.parametrize("change", ["replaced", "new image", "image not yet known", "user data too", "no details", "removed"])
+def test_a_resize_that_is_more_than_a_resize_is_refused(deploy, change):
+    deploy()
+    result, log, _ = deploy("resize", "t4g.xlarge", CHANGE=change)
+    assert result.returncode != 0
+    assert "replace" in result.stderr
+    assert log == []
+
+
+@posix
+def test_a_resize_to_another_architecture_is_refused(deploy):
+    deploy()
+    result, log, _ = deploy("resize", "c7i.2xlarge")
+    assert result.returncode != 0
+    assert "arm64" in result.stderr
+    assert log == []
+
+
+@posix
+def test_a_resize_with_an_active_run_changes_nothing(deploy):
+    deploy()
+    result, log, _ = deploy("resize", "t4g.xlarge", FAIL_STEP="quiesce.sh")
+    assert result.returncode != 0
+    assert log == ["host quiesce.sh"]
+
+
+@posix
+def test_a_repeated_resize_only_confirms_the_host(deploy):
+    deploy()
+    result, log, _ = deploy("resize", "c7g.2xlarge")
+    assert result.returncode == 0, result.stderr
+    assert log == ["host checks.sh resume"]
+
+
+@posix
+def test_an_update_keeps_the_image_and_the_instance_type(deploy):
+    deploy()
+    result, _, _ = deploy(INSTANCE_TYPE="t4g.xlarge")
+    assert result.returncode == 0, result.stderr
+    change = deploy.read()["change"]
+    assert "ParameterKey=AmiId,UsePreviousValue=true" in change
+    assert "ParameterKey=InstanceType,UsePreviousValue=true" in change
+
+
+@posix
+def test_a_resume_starts_docker_and_the_firewall_before_the_connector(tmp_path):
+    calls = tmp_path / "calls"
+    _stub(tmp_path, "systemctl", f'echo "$*" >>"{calls}"')
+    _stub(tmp_path, "iptables", "true")
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(["bash", str(AWS / "host" / "checks.sh"), "resume"], env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    seen = calls.read_text().splitlines()
+    assert seen.index("start docker") < seen.index("start deerflow-cloudflared")
+    assert "is-active --quiet deerflow-metadata-firewall" in seen
 
 
 @posix

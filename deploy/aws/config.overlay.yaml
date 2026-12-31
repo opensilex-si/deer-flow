@@ -41,6 +41,8 @@ sandbox:
   # Tag for readers, digest for Docker. The multi-arch index includes arm64.
   image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0@sha256:6328d7fd2f0ff0b4c147c3d05b3df1ce331f4a482eb6e550ecd64ed1fcf906e7
   allow_host_bash: false
+  # Each sandbox may use 2 CPUs and 2 GB; 2 fit hosts with 4 or 8 vCPU.
+  replicas: 2
   network:
     mode: allowlist
     allow_domains:

@@ -74,6 +74,8 @@ resume)
     systemctl is-active --quiet deerflow-metadata-firewall || { echo "FAIL: the metadata firewall unit is not active" >&2; exit 1; }
     iptables -C DOCKER-USER -d 169.254.169.254/32 -j DEERFLOW-METADATA || { echo "FAIL: the metadata rule is missing" >&2; exit 1; }
     echo "ok: metadata firewall"
+    # A resize stops Docker without a restart if the stack update then fails.
+    systemctl start docker
     # A disabled connector was closed on purpose, by an update. Leave it closed.
     if ! systemctl is-enabled --quiet deerflow-cloudflared; then
         echo "the connector is not enabled; the site stays closed (deploy.sh connector opens it)"

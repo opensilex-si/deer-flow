@@ -32,7 +32,7 @@ in it overrides your environment.
 EXPECTED_ACCOUNT_ID=<12 digit account id>         # no script changes another account
 REPO_URL=https://github.com/<owner>/<fork>.git   # the host clones this
 REF=<full 40-character commit id>
-INSTANCE_TYPE=c7g.2xlarge                         # arm64 only, see "Instance size"
+INSTANCE_TYPE=c7g.2xlarge                         # arm64, at creation, see "Instance size"
 ```
 
 Owner steps read `EXPECTED_ACCOUNT_ID` too. In CloudShell, set it on the command
@@ -222,15 +222,44 @@ above the cap, the cutoff stays. To change the cap, run `bootstrap-iam.sh` with 
 
 ## Instance size
 
-`INSTANCE_TYPE` takes any arm64 type. Set it before the first deployment. On an
-existing stack, CloudFormation can report that a change of type might replace
-the instance, and `deploy.sh` then refuses the update. A resize of an existing
-stack is not tested. The prices here are for the default.
+`INSTANCE_TYPE` applies when the stack is created. Later, only `resize` changes
+the type, and an update keeps the type and the image of the running instance.
+
+```bash
+bash deploy/aws/deploy.sh resize t4g.xlarge      # and back: resize c7g.2xlarge
+bash deploy/aws/accept.sh public                 # confirm the login page from outside
+```
+
+`resize` takes a few minutes, during which the site is closed. It refuses while a
+run is active (`DROP_RUNS=1` loses those runs), and it refuses a type of another
+architecture. It stops the connector and Docker, snapshots the data volume and
+updates the stack with the previous template and parameters, so only the type
+changes. It refuses a change set that could replace the instance for any other
+reason. Then it confirms the metadata firewall, starts the connector through its
+start guard and checks it. A connector that was closed before the resize stays
+closed.
+
+If the command fails after it closed the site, run
+`bash deploy/aws/pause.sh resume`, or run the same `resize` again.
+
+What AWS documents about a change of type:
+
+- CloudFormation lists `InstanceType` as an update with
+  [some interruption](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-ec2-instance.html),
+  and says that restart or replacement depends on whether the types are
+  compatible. A change set can therefore show `Conditional`.
+- EC2 [keeps the attached root and data volumes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-ec2-instance-stop-start-works.html)
+  over a stop and start. The public IPv4 address changes.
+- A replacement is what gives a resource a new physical id, so an update that
+  does not replace keeps the instance id. The EC2 guide says this in so many
+  words only for hibernation.
+
+No resize has run on real AWS. The prices here are for the default.
 
 For 4 vCPU and 16 GB, for example `t4g.xlarge` (about $98 a month on demand),
-set `sandbox.replicas: 2` in `config.overlay.yaml`. Each sandbox may use 2 CPUs
-and 2 GB, and the default keeps 3. Keep one Gateway worker and the default
-subagent concurrency. A `t4g` instance runs on CPU credits: long builds and busy
+`config.overlay.yaml` sets `sandbox.replicas: 2`, which suits both sizes for a
+few users: each sandbox may use 2 CPUs and 2 GB. Keep one Gateway worker and the
+default subagent concurrency. A `t4g` instance runs on CPU credits: long builds and busy
 sandboxes are billed above its baseline. This size is not load tested.
 
 ## Publish the code to a public fork

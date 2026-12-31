@@ -4,6 +4,7 @@
 #   deploy.sh                          create the host, or update it to $REF
 #   deploy.sh connector                install the Tunnel connector (after the admin exists)
 #   deploy.sh rollback <snapshot-id>   restore the data volume and deploy $REF
+#   deploy.sh resize <instance-type>   change the instance type; code and data stay
 #
 # An update closes the site, snapshots the data volume, deploys, and reopens.
 set -euo pipefail
@@ -16,12 +17,62 @@ command_name=${1:-up}
 case $command_name in
 up | connector) ;;
 rollback) snapshot=${2:?usage: deploy.sh rollback <snapshot-id>} ;;
-*) die "usage: deploy.sh [connector | rollback <snapshot-id>]" ;;
+resize) type=${2:?usage: deploy.sh resize <instance-type>} ;;
+*) die "usage: deploy.sh [connector | rollback <snapshot-id> | resize <instance-type>]" ;;
 esac
 
 if [ "$command_name" = "connector" ]; then
     instance=$(stack_output "$STACK" InstanceId)
     run_on_host "$instance" "bash /opt/deer-flow/deploy/aws/host/install-connector.sh"
+    exit 0
+fi
+
+# Start what a stop or a restart should have brought back, and check it.
+confirm_host() { # instance-id
+    aws ec2 wait instance-status-ok --instance-ids "$1"
+    wait_for_ssm "$1"
+    run_on_host "$1" "bash /opt/deer-flow/deploy/aws/host/checks.sh resume"
+}
+
+# A resize keeps the template and every other parameter, so that nothing but the
+# type can change. It drains, snapshots, changes and reopens.
+if [ "$command_name" = "resize" ]; then
+    require_session_plugin
+    instance=$(stack_output "$STACK" InstanceId)
+    facts=$(aws ec2 describe-instances --instance-ids "$instance" --output text \
+        --query 'Reservations[0].Instances[0].[State.Name, RootDeviceType, Architecture, InstanceType]')
+    read -r state root architecture current <<<"$facts"
+    [ "$state" = running ] || die "the instance is $state; resize a running instance (pause.sh resume starts it)"
+    if [ "$current" = "$type" ]; then
+        confirm_host "$instance"
+        echo "$instance is already $type"
+        exit 0
+    fi
+    [ "$root" = ebs ] || die "the root volume is not on EBS; a new type would replace the instance"
+    supported=$(aws ec2 describe-instance-types --instance-types "$type" \
+        --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures' --output text)
+    grep -qw -- "$architecture" <<<"$supported" || die "$type does not run $architecture; not resizing"
+    parameters=()
+    for key in VpcId SubnetId AmiId InstanceProfileName; do
+        parameters+=("ParameterKey=$key,UsePreviousValue=true")
+    done
+    plan_change "$STACK" --use-previous-template --tags 'Key=app,Value=deerflow' \
+        --parameters "${parameters[@]}" "ParameterKey=InstanceType,ParameterValue=$type"
+    [ "$PLAN" != none ] || die "the stack already asks for $type, but the instance is $current; check the stack"
+    volume=$(data_volume "$STACK")
+    [ -n "$volume" ] || die "there is no data volume"
+    wait_for_ssm "$instance"
+    # The connector stays enabled and the containers stay, so both return after
+    # the restart. Docker stops so that the snapshot is of a closed database.
+    run_on_host "$instance" "set -e
+PAUSE=1 DROP_RUNS=${DROP_RUNS:-0} bash /opt/deer-flow/deploy/aws/host/quiesce.sh
+systemctl stop docker.socket docker
+sync"
+    before=$(snapshot_data_volume "$volume" "deerflow before resize to $type")
+    echo "snapshot before the resize: $before"
+    apply_stack "$STACK"
+    confirm_host "$instance"
+    echo "resized $instance from $current to $type"
     exit 0
 fi
 

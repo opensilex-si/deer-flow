@@ -64,33 +64,25 @@ stack_output() { # stack key
         --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
 }
 
-# Decide how to bring the stack up to date, without changing it yet. Sets PLAN to
-# `create`, `none` or a change set name. Refuses to replace the instance.
-plan_stack() { # stack
-    local state vpc subnet ami status reason replaced
-    require_session_plugin
-    state=$(stack_state "$1")
-    vpc=${VPC_ID:-$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)}
-    subnet=${SUBNET_ID:-$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" Name=default-for-az,Values=true \
-        --query 'sort_by(Subnets,&AvailabilityZone)[0].SubnetId' --output text)}
-    if [ "$state" = absent ]; then
-        ami=$(aws ssm get-parameter --query Parameter.Value --output text \
-            --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id)
-    else
-        # Keep the image the instance was built from, or the update replaces it.
-        ami=$(aws cloudformation describe-stacks --stack-name "$1" \
-            --query "Stacks[0].Parameters[?ParameterKey=='AmiId'].ParameterValue" --output text)
-    fi
-    STACK_ARGS=(--stack-name "$1" --template-body "file://$AWS_DIR/template.yaml" --tags 'Key=app,Value=deerflow'
-        --parameters "ParameterKey=VpcId,ParameterValue=$vpc" "ParameterKey=SubnetId,ParameterValue=$subnet"
-        "ParameterKey=AmiId,ParameterValue=$ami" "ParameterKey=InstanceType,ParameterValue=${INSTANCE_TYPE:-c7g.2xlarge}")
-    if [ "$state" = absent ]; then
-        PLAN=create
-        return
-    fi
+# The one instance change that is accepted besides an in-place one. CloudFormation
+# marks a new InstanceType `Conditional`: a stop and start, not a new instance,
+# for an EBS-backed instance and a type of the same architecture (resize checks
+# both). Every recreating detail must be InstanceType, so that a new image, or
+# anything CloudFormation cannot tell yet, is refused.
+REPLACEMENTS="Changes[?ResourceChange.ResourceType=='AWS::EC2::Instance' && ResourceChange.Replacement!='False'
+ && !(ResourceChange.Replacement=='Conditional'
+  && ResourceChange.Details[?Target.Name=='InstanceType']
+  && !(ResourceChange.Details[?Target.RequiresRecreation!='Never' && Target.Name!='InstanceType']))
+].ResourceChange.LogicalResourceId"
+
+# Make a change set for an existing stack, without executing it. Sets PLAN to
+# `none` or its name. Refuses to replace the instance.
+plan_change() { # stack create-change-set-arguments...
+    local status reason replaced
     PLAN="deerflow-$(date +%s)-$$"
-    aws cloudformation create-change-set "${STACK_ARGS[@]}" --change-set-name "$PLAN" >/dev/null
     local change=(--stack-name "$1" --change-set-name "$PLAN")
+    shift
+    aws cloudformation create-change-set "${change[@]}" "$@" >/dev/null
     # The waiter also fails when there is nothing to change.
     aws cloudformation wait change-set-create-complete "${change[@]}" 2>/dev/null || true
     status=$(aws cloudformation describe-change-set "${change[@]}" --query '[Status, StatusReason]' --output text)
@@ -99,16 +91,43 @@ plan_stack() { # stack
         aws cloudformation delete-change-set "${change[@]}"
         case $reason in
         *"didn't contain changes"* | *"No updates are to be performed"*) PLAN=none ;;
-        *) die "cannot plan the update of $1: $status $reason" ;;
+        *) die "cannot plan the change: $status $reason" ;;
         esac
         return
     fi
-    replaced=$(aws cloudformation describe-change-set "${change[@]}" --output text \
-        --query "Changes[?ResourceChange.ResourceType=='AWS::EC2::Instance' && ResourceChange.Replacement!='False'].ResourceChange.LogicalResourceId")
+    replaced=$(aws cloudformation describe-change-set "${change[@]}" --output text --query "$REPLACEMENTS")
     if [ -n "$replaced" ] && [ "$replaced" != None ]; then
         aws cloudformation delete-change-set "${change[@]}"
-        die "this update would replace the instance ($replaced); not doing it"
+        die "this change would replace the instance ($replaced); not doing it"
     fi
+}
+
+# Decide how to bring the stack up to date, without changing it yet. Sets PLAN to
+# `create`, `none` or a change set name. An existing instance keeps its image and
+# its type; only `deploy.sh resize` changes the type.
+plan_stack() { # stack
+    local state vpc subnet image type
+    require_session_plugin
+    state=$(stack_state "$1")
+    vpc=${VPC_ID:-$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)}
+    subnet=${SUBNET_ID:-$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" Name=default-for-az,Values=true \
+        --query 'sort_by(Subnets,&AvailabilityZone)[0].SubnetId' --output text)}
+    if [ "$state" = absent ]; then
+        image="ParameterValue=$(aws ssm get-parameter --query Parameter.Value --output text \
+            --name /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id)"
+        type="ParameterValue=${INSTANCE_TYPE:-c7g.2xlarge}"
+    else
+        image="UsePreviousValue=true"
+        type="UsePreviousValue=true"
+    fi
+    STACK_ARGS=(--stack-name "$1" --template-body "file://$AWS_DIR/template.yaml" --tags 'Key=app,Value=deerflow'
+        --parameters "ParameterKey=VpcId,ParameterValue=$vpc" "ParameterKey=SubnetId,ParameterValue=$subnet"
+        "ParameterKey=AmiId,$image" "ParameterKey=InstanceType,$type")
+    if [ "$state" = absent ]; then
+        PLAN=create
+        return
+    fi
+    plan_change "$1" "${STACK_ARGS[@]:2}"
 }
 
 apply_stack() { # stack, after plan_stack
