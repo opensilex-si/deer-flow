@@ -631,4 +631,3 @@ def test_deploy_rejects_a_missing_compose_override_before_starting(deploy_fixtur
     assert result.returncode == 1
     assert "DEER_FLOW_COMPOSE_OVERRIDE must name a readable file" in result.stderr
     assert not capture.exists() or "build" not in capture.read_text(encoding="utf-8").splitlines()
-
