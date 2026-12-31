@@ -387,10 +387,12 @@ def test_fetch_credential_saves_a_private_copy_before_it_deletes_the_server_one(
     # A retry finds the file of an earlier try, readable by others.
     (saved / name).write_text("stale\n", encoding="utf-8")
     (saved / name).chmod(0o644)
+    # A tracing line in the operator's curl configuration would print the password.
+    (mac_home / ".curlrc").write_text("trace-ascii = -\n", encoding="utf-8")
 
     with hand_over.serve(server_home, port=0) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = {**os.environ, "HOME": str(mac_home), "HAND_OVER_PORT": str(server.server_port)}
+        env = {**os.environ, "HOME": str(mac_home), "CURL_HOME": str(mac_home), "HAND_OVER_PORT": str(server.server_port)}
 
         def fetch(argument):
             return subprocess.run(["bash", str(AWS / "fetch-credential.sh"), argument], env=env, capture_output=True, text=True, timeout=60)

@@ -15,11 +15,12 @@ umask 077
 mkdir -p "$directory"
 chmod 700 "$directory"
 
+# curl -q, first, skips ~/.curlrc, where a tracing line would print the password.
 # A new file, so that no earlier file's permissions carry over.
 partial=$(mktemp "$directory/.partial.XXXXXX")
 trap 'rm -f "$partial"' EXIT
-curl -fsS --noproxy 127.0.0.1 -o "$partial" "$url"
+curl -q -fsS --noproxy 127.0.0.1 -o "$partial" "$url"
 mv -f "$partial" "$directory/$name"
 # The server copy goes only after the local one is in place.
-curl -fsS --noproxy 127.0.0.1 -X DELETE "$url"
+curl -q -fsS --noproxy 127.0.0.1 -X DELETE "$url"
 echo "saved $directory/$name"
