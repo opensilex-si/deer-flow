@@ -14,7 +14,7 @@ if ! command -v cloudflared >/dev/null; then
     apt-get install -y -qq cloudflared
 fi
 install -d /usr/local/lib/deerflow
-install -m 0755 "$SOURCE/cloudflared-config.sh" "$SOURCE/start-guard.sh" /usr/local/lib/deerflow/
+install -m 0755 "$SOURCE/cloudflared-config.sh" "$SOURCE/start-guard.sh" "$SOURCE/check_ingress.py" /usr/local/lib/deerflow/
 install -m 0644 "$SOURCE/deerflow-cloudflared.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable deerflow-cloudflared

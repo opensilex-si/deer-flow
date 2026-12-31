@@ -25,28 +25,50 @@ if [ "$command_name" = "connector" ]; then
     exit 0
 fi
 
-: "${REPO_URL:?set REPO_URL}"
-: "${REF:?set REF}"
-existed=0
-stack_exists "$STACK" && existed=1
-create_or_update_stack "$STACK"
-instance=$(stack_output "$STACK" InstanceId)
-wait_for_ssm "$instance"
-volume=$(data_volume "$STACK")
+require_ref
+if [ "$command_name" = "rollback" ]; then
+    state=$(aws ec2 describe-snapshots --snapshot-ids "$snapshot" --query 'Snapshots[0].State' --output text)
+    [ "$state" = completed ] || die "snapshot $snapshot is $state"
+fi
 
-# An update closes the site first. A first setup has nothing to stop yet.
-if [ "$existed" = 1 ] && [ -n "$volume" ]; then
-    state=$(run_on_host "$instance" "[ -f /opt/deer-flow/deploy/aws/host/quiesce.sh ] && echo installed || true")
+# Plan first: an update that would replace the instance is refused while the
+# site is still open.
+plan_stack "$STACK"
+
+# An update closes the site and saves the data before the stack changes. A first
+# setup has nothing to stop yet.
+existed=0
+if [ "$PLAN" != create ]; then
+    existed=1
+    instance=$(stack_output "$STACK" InstanceId)
+    wait_for_ssm "$instance"
+    state=$(run_on_host "$instance" "set -e
+[ -f /opt/deer-flow/deploy/aws/host/quiesce.sh ] || exit 0
+git -C /opt/deer-flow fetch -q origin
+git -C /opt/deer-flow cat-file -e '$REF^{commit}'
+echo installed")
     if grep -q '^installed' <<<"$state"; then
         run_on_host "$instance" "DROP_RUNS=${DROP_RUNS:-0} bash /opt/deer-flow/deploy/aws/host/quiesce.sh"
-        before=$(snapshot_data_volume "$volume" "deerflow before $REF")
-        echo "snapshot before the change: $before"
+        volume=$(data_volume "$STACK")
+        if [ -n "$volume" ]; then
+            before=$(snapshot_data_volume "$volume" "deerflow before $REF")
+            echo "snapshot before the change: $before"
+        fi
     fi
 fi
 
+apply_stack "$STACK"
+instance=$(stack_output "$STACK" InstanceId)
+wait_for_ssm "$instance"
+
 if [ "$command_name" = "rollback" ]; then
-    # Each step is skipped if an earlier attempt already did it.
-    if [ -n "$volume" ]; then
+    volume=$(data_volume "$STACK")
+    restored=""
+    [ -z "$volume" ] || restored=$(volume_tag "$volume" deerflow-source)
+    if [ "$restored" = "$snapshot" ] && [ "${FRESH:-0}" != 1 ]; then
+        # An earlier attempt at this rollback made it.
+        echo "using $volume, already restored from $snapshot (FRESH=1 restores it again)"
+    elif [ -n "$volume" ]; then
         run_on_host "$instance" "set -e
 systemctl stop docker.socket docker 2>/dev/null || true
 ! mountpoint -q /data || umount /data

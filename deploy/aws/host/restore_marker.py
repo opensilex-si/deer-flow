@@ -7,13 +7,14 @@ Runs inside the Gateway container.
 """
 
 import hashlib
+import os
 import secrets
 import sys
 from pathlib import Path
 
 from deerflow.config.credentials_key import load_credentials_cipher
 
-HOME = Path("/app/backend/.deer-flow")
+HOME = Path(os.environ.get("DEER_FLOW_HOME") or "/app/backend/.deer-flow")
 marker, sealed = HOME / "restore-marker.bin", HOME / "restore-marker.enc"
 cipher = load_credentials_cipher(base_dir=HOME)
 

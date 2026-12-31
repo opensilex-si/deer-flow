@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Acceptance checks that run on the host, as root. accept.sh calls them.
 #
-#   checks.sh chat | sandbox | guard | models | admin | resume
+#   checks.sh chat | sandbox | guard | models | ingress | admin | resume
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -16,14 +16,27 @@ address() { # container
     docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$1" | awk '{print $1}'
 }
 
-case ${1:?usage: checks.sh chat|sandbox|guard|models|admin|resume} in
+case ${1:?usage: checks.sh chat|sandbox|guard|models|ingress|admin|resume} in
 chat) gateway_python check_chat.py ;;
 models) gateway_python check_models.py ;;
+ingress)
+    parameter() {
+        aws ssm get-parameter --region us-east-1 --name "/deerflow/$1" --query Parameter.Value --output text
+    }
+    host=$(parameter hostname)
+    team=$(parameter access-team)
+    audience=$(parameter access-aud)
+    python3 "$REPO/deploy/aws/host/check_ingress.py" /run/cloudflared/config.yml "$host" "$team" "$audience"
+    systemctl is-active deerflow-cloudflared
+    echo "ok: the connector requires the Access token of this application"
+    ;;
 sandbox)
     targets="http://$(address deer-flow-nginx):2026/ http://$(address deer-flow-gateway):8001/health http://$(address deer-flow-redis):6379/ http://169.254.169.254/latest/meta-data/"
     # shellcheck disable=SC2086
     gateway_python check_sandbox.py $targets
-    docker exec deer-flow-nginx true
+    # Positive control: without it a broken wget would look like a closed route.
+    docker exec deer-flow-nginx wget -q -T 5 -O /dev/null http://127.0.0.1:2026/health ||
+        { echo "FAIL: the metadata probe does not work in the nginx container" >&2; exit 1; }
     if docker exec deer-flow-nginx wget -q -T 5 -O /dev/null http://169.254.169.254/latest/meta-data/ 2>/tmp/probe ||
         grep -q 'HTTP/' /tmp/probe; then
         echo "FAIL: the nginx container reaches instance metadata" >&2

@@ -1,0 +1,35 @@
+# shellcheck shell=bash
+# Sourced by every script that calls AWS from the operator's computer or
+# CloudShell. Settings come from the environment or deploy/aws/site.env (not
+# committed). Set AWS_PROFILE in the shell, not there: the owner steps use
+# another one.
+AWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+if [ -f "$AWS_DIR/site.env" ]; then . "$AWS_DIR/site.env"; fi
+# The policies name us-east-1. AWS_REGION would override AWS_DEFAULT_REGION.
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_PAGER=""
+
+die() {
+    echo "$*" >&2
+    exit 1
+}
+
+require_account() {
+    [ -z "${ACCOUNT_CHECKED:-}" ] || return 0
+    [[ ${EXPECTED_ACCOUNT_ID:-} =~ ^[0-9]{12}$ ]] || die "set EXPECTED_ACCOUNT_ID, the 12 digit id of the account to change"
+    local actual
+    actual=$(command aws sts get-caller-identity --query Account --output text) || die "cannot tell which account this is"
+    [ "$actual" = "$EXPECTED_ACCOUNT_ID" ] || die "these credentials are for account $actual, not the expected account"
+    ACCOUNT_CHECKED=1
+}
+
+# Every AWS call of these scripts passes here. A call that is not a plain read
+# first proves the account.
+aws() {
+    case ${2:-} in
+    describe-* | get-* | list-* | wait | filter-log-events) ;;
+    *) require_account ;;
+    esac
+    command aws "$@"
+}

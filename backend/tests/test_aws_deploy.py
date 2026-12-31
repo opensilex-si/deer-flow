@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 from fnmatch import fnmatchcase
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 import yaml
 from botocore.client import BaseClient
 
+from deerflow.community.aio_sandbox import network_proxy
 from deerflow.config.app_config import AppConfig
 from deerflow.models import create_chat_model
 
@@ -322,13 +328,15 @@ def test_remote_command_reports_the_exit_code_of_the_script(tmp_path, exit_code)
     assert result.stdout.splitlines() == ['quotes "and" $((1+1))', "heredoc", f"DEERFLOW_RC={exit_code}"]
 
 
-# A stateful stand-in for the AWS CLI calls that deploy.sh makes.
+# A stateful stand-in for the AWS CLI calls that the operator scripts make.
 FAKE_AWS = """
 import base64, json, os, re, sys
 from pathlib import Path
 
 path = Path(os.environ["FAKE_STATE"])
-state = json.loads(path.read_text()) if path.exists() else {"stack": False, "volumes": {}, "log": []}
+state = json.loads(path.read_text()) if path.exists() else {"stacks": [], "volumes": {}, "log": []}
+for key, value in (("snapshots", {}), ("owner", "deerflow"), ("deny", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1)):
+    state.setdefault(key, value)
 args = sys.argv[1:]
 op = " ".join(args[:2])
 
@@ -337,27 +345,62 @@ def option(name):
     return args[args.index(name) + 1] if name in args else ""
 
 
-out, code = "", 0
-query = option("--query")
+def done(code=0):
+    path.write_text(json.dumps(state))
+    if out:
+        print(out)
+    sys.exit(code)
+
+
+out, query = "", option("--query")
 if op == os.environ.get("FAIL_OP"):
-    sys.exit(255)
-if op == "cloudformation describe-stacks":
-    code = 0 if state["stack"] else 255
-    out = "i-1" if "InstanceId" in query else "ami-1"
-elif op in ("cloudformation create-stack", "cloudformation update-stack"):
+    print("An error occurred (Throttling): try later", file=sys.stderr)
+    done(255)
+if op == "sts get-caller-identity":
+    out = os.environ.get("FAKE_ACCOUNT", "111122223333")
+elif op == "cloudformation describe-stacks":
+    if option("--stack-name") not in state["stacks"]:
+        print(f"An error occurred (ValidationError): Stack with id {option('--stack-name')} does not exist", file=sys.stderr)
+        done(255)
+    if "StackStatus" in query:
+        out = "CREATE_COMPLETE\\t" + state["owner"]
+    else:
+        out = "i-1" if "InstanceId" in query else "ami-1"
+elif op == "cloudformation create-stack":
     state["log"].append(args[1])
-    state["stack"] = True
+    state["stacks"].append(option("--stack-name"))
+elif op in ("cloudformation create-change-set", "cloudformation delete-change-set"):
+    pass
+elif op == "cloudformation describe-change-set":
+    if "Changes" in query:
+        out = "Instance" if os.environ.get("REPLACES") else ""
+    elif os.environ.get("NO_CHANGES"):
+        out = "FAILED\\tThe submitted information didn't contain changes."
+    else:
+        out = "CREATE_COMPLETE\\tNone"
+elif op == "cloudformation execute-change-set":
+    state["log"].append("update-stack")
 elif op == "cloudformation delete-stack":
     state["log"].append(f"delete-stack {option('--stack-name')}")
-    state["stack"] = False
+    state["stacks"].remove(option("--stack-name"))
     for value in state["volumes"].values():
-        value["instance"] = None
+        if value["tag"] == option("--stack-name"):
+            value["instance"] = None
 elif op == "ec2 modify-instance-attribute":
     pass
 elif op == "ec2 describe-instances" and "State.Name" in query:
     out = state.get("power", "running")
-elif op in ("ec2 stop-instances", "ec2 start-instances"):
-    state["power"] = "stopped" if "stop" in args[1] else "running"
+elif op == "ec2 describe-instances" and "PublicIpAddress" in query:
+    out = os.environ.get("PUBLIC_IP", "None")
+elif op == "ec2 describe-security-groups":
+    out = os.environ.get("INBOUND_RULES", "0")
+elif op in ("ec2 stop-instances", "ec2 start-instances", "ec2 reboot-instances"):
+    if op != "ec2 reboot-instances":
+        state["power"] = "stopped" if "stop" in args[1] else "running"
+    elif not os.environ.get("NO_REBOOT"):
+        state["boot"] += 1
+    if op == "ec2 reboot-instances":
+        state["log"].append("reboot")
     state["log"].append(args[1])
 elif op == "ec2 delete-volume":
     state["log"].append(f"delete-volume {option('--volume-id')}")
@@ -366,44 +409,103 @@ elif op == "ssm describe-instance-information":
     out = "Online"
 elif op == "ec2 describe-volumes":
     if "--volume-ids" in args:
-        out = state["volumes"][option("--volume-ids")]["instance"] or "None"
+        volume = state["volumes"][option("--volume-ids")]
+        tag = re.search(r"Key=='([\\w-]+)'", query)
+        out = (volume.get(tag[1].removeprefix("deerflow-")) if tag else volume["instance"]) or "None"
     else:
         tag = option("--filters").rsplit("Values=", 1)[1]
         out = "\\t".join(key for key, value in state["volumes"].items() if value["tag"] == tag)
 elif op == "ec2 create-volume":
     out = f"vol-{len(state['volumes']) + 1}"
-    tag = re.search(r"deerflow-data,Value=([\\w-]+)", option("--tag-specifications"))[1]
-    state["volumes"][out] = {"tag": tag, "instance": None}
+    specification = option("--tag-specifications")
+    volume = {"tag": re.search(r"deerflow-data,Value=([\\w-]+)", specification)[1], "instance": None}
+    for name in ("source", "blank"):
+        if match := re.search(rf"deerflow-{name},Value=([\\w-]+)", specification):
+            volume[name] = match[1]
+    state["volumes"][out] = volume
     state["log"].append(f"create-volume {out} {option('--snapshot-id') or 'empty'}")
 elif op in ("ec2 attach-volume", "ec2 detach-volume"):
     volume = option("--volume-id")
     state["volumes"][volume]["instance"] = option("--instance-id") or None
     state["log"].append(f"{args[1]} {volume}")
 elif op == "ec2 create-tags":
-    state["volumes"][option("--resources")]["tag"] = option("--tags").rsplit("Value=", 1)[1]
+    key, value = re.match(r"Key=([\\w-]+),Value=([\\w-]+)", option("--tags")).groups()
+    state["volumes"][option("--resources")]["tag" if key == "deerflow-data" else key.removeprefix("deerflow-")] = value
 elif op == "ec2 create-snapshot":
-    out = "snap-1"
+    out = f"snap-{len(state['snapshots']) + 1}"
+    state["snapshots"][out] = option("--volume-id")
     state["log"].append("snapshot")
 elif op == "ec2 describe-snapshots":
-    out = "completed"
+    if "VolumeId" in query:
+        out = os.environ.get("SNAPSHOT_OF", state["snapshots"].get(option("--snapshot-ids"), "vol-none")) + "\\tcompleted"
+    else:
+        out = "completed"
+elif op == "ssm get-parameter" and "/deerflow/daily-cap" in args:
+    out = "10"
+elif op == "ssm get-parameter" and option("--name").endswith("-profile-arn"):
+    out = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"
+elif op == "ssm get-parameters":
+    out = "None"
+elif op == "lambda get-function":
+    out = "arn:breaker"
+elif op == "lambda invoke":
+    state["deny"] = True
+    state["log"].append("invoke-breaker")
+elif op == "iam get-role-policy":
+    if not state["deny"]:
+        print("An error occurred (NoSuchEntity): none", file=sys.stderr)
+        done(254)
+elif op == "iam delete-role-policy":
+    state["deny"] = False
+    state["log"].append("delete-deny")
+    if os.environ.get("TRIPS_DURING_DELETE"):
+        state["alarm"] = "ALARM"
+elif op == "cloudwatch put-metric-alarm":
+    state["threshold"] = json.loads(option("--cli-input-json"))["Threshold"]
+    state["log"].append("put-alarm")
+elif op == "cloudwatch set-alarm-state":
+    state["alarm"] = os.environ.get("ALARM_AFTER_RESET", "OK")
+    state["log"].append("set-alarm-state")
+elif op == "cloudwatch describe-alarms" and "StateValue" in query and "Threshold" not in query:
+    out = state["alarm"]
+elif op == "cloudwatch describe-alarms" and "StateValue" in query:
+    out = f"{state['alarm']}\\t{state['threshold']}\\tTrue\\tarn:breaker"
+elif op == "cloudwatch describe-alarms":
+    out = "s-id\\th-id"
+elif op == "cloudwatch get-metric-data":
+    out = os.environ.get("ESTIMATE", "0.5")
+elif op == "cloudwatch get-metric-statistics":
+    out = "5.0"
+elif op == "cloudwatch describe-alarm-history":
+    out = "Successfully executed action arn:aws:lambda"
+elif op == "logs filter-log-events":
+    out = "put deerflow-breaker-deny"
 elif op == "ssm start-session":
     encoded = re.search(r"echo (\\S+) \\| base64", option("--parameters"))[1]
     script = base64.b64decode(encoded).decode()
-    step = next((name for name in ("restore_marker.py", "echo installed", "quiesce.sh", "setup.sh", "umount") if name in script), script)
-    state["log"].append(f"host {step}")
+    names = ("boot_id", "is-active deerflow-cloudflared", "restore_marker.py", "check_ingress.py", "echo installed", "quiesce.sh", "setup.sh", "umount", "VALUE")
+    step = next((name for name in names if name in script), script)
+    if step == "boot_id":
+        out = f"BOOT {state['boot']}\\n"
+    else:
+        state["log"].append(f"host {step}")
     if step == "restore_marker.py":
-        out = "SHA " + "b" * 64 + "\\nADMIN admin@example.test\\n"
+        out = "SHA " + "b" * 64 + "\\nADMIN " + os.environ.get("ADMINS", "admin@example.test") + "\\n"
     if step == "echo installed":
         out = "installed\\n"
+    if step == "VALUE":
+        out = "VALUE hostname app.example.test\\nVALUE access-team team\\nVALUE access-aud aud123\\n"
+    if step.endswith("checks.sh models"):
+        denies = state["deny"] and not os.environ.get("DENY_IGNORED")
+        out = "".join(f"MODEL {name} {'denied' if denies else 'answers'}\\n" for name in ("sonnet", "haiku"))
+        if state["threshold"] < 1:
+            state["deny"], state["alarm"] = True, "ALARM"
     out += "DEERFLOW_RC=" + ("1" if step == os.environ.get("FAIL_STEP") else "0")
 elif op.split()[1] in ("describe-vpcs", "describe-subnets", "describe-instances", "get-parameter"):
     out = "x"
 elif args[1] != "wait":
     sys.exit(f"unexpected call: {args}")
-path.write_text(json.dumps(state))
-if out:
-    print(out)
-sys.exit(code)
+done()
 """
 
 
@@ -413,16 +515,33 @@ def deploy(tmp_path):
     shutil.copytree(AWS, scripts, ignore=shutil.ignore_patterns("site.env", "__pycache__"))
     (tmp_path / "fake_aws.py").write_text(FAKE_AWS, encoding="utf-8")
     _stub(tmp_path, "aws", f'exec "{sys.executable}" "{tmp_path / "fake_aws.py"}" "$@"')
+    _stub(tmp_path, "session-manager-plugin", "true")
+    _stub(tmp_path, "sleep", "true")
+    _stub(tmp_path, "curl", 'printf "HTTP/2 %s\\r\\nlocation: %s\\r\\n\\r\\n" "${CURL_STATUS:-302}" "$CURL_LOCATION"')
     state = tmp_path / "state.json"
-    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "FAKE_STATE": str(state), "REPO_URL": "https://example.test/repo.git", "REF": "a" * 40, "STACK": "deerflow"}
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_STATE": str(state),
+        "REPO_URL": "https://example.test/repo.git",
+        "REF": "a" * 40,
+        "STACK": "deerflow",
+        "EXPECTED_ACCOUNT_ID": "111122223333",
+    }
 
     def run(*arguments, script="deploy.sh", **extra):
         result = subprocess.run(["bash", str(scripts / script), *arguments], env={**env, "HOME": str(tmp_path), **extra}, capture_output=True, text=True, timeout=120)
-        saved = json.loads(state.read_text())
+        saved = json.loads(state.read_text()) if state.exists() else {"log": [], "volumes": {}}
         log, saved["log"] = saved["log"], []
         state.write_text(json.dumps(saved))
         return result, log, saved["volumes"]
 
+    def change(**values):
+        saved = json.loads(state.read_text()) if state.exists() else {"stacks": [], "volumes": {}, "log": []}
+        state.write_text(json.dumps({**saved, **values}))
+
+    run.change = change
+    run.read = lambda: json.loads(state.read_text())
     return run
 
 
@@ -431,10 +550,12 @@ def test_deploy_creates_once_and_closes_the_site_before_an_update(deploy):
     result, log, volumes = deploy()
     assert result.returncode == 0, result.stderr
     assert log == ["create-stack", "create-volume vol-1 empty", "attach-volume vol-1", "host setup.sh"]
+    assert volumes["vol-1"]["blank"] == "0"
 
     result, log, volumes = deploy()
     assert result.returncode == 0, result.stderr
-    assert log == ["update-stack", "host echo installed", "host quiesce.sh", "snapshot", "host setup.sh"]
+    # The site is closed and the data saved before the stack changes.
+    assert log == ["host echo installed", "host quiesce.sh", "snapshot", "update-stack", "host setup.sh"]
     assert list(volumes) == ["vol-1"]
 
 
@@ -452,8 +573,8 @@ def test_rollback_keeps_the_replaced_volume(deploy):
     result, log, volumes = deploy("rollback", "snap-9")
     assert result.returncode == 0, result.stderr
     assert log[log.index("host umount") :] == ["host umount", "detach-volume vol-1", "create-volume vol-2 snap-9", "attach-volume vol-2", "host setup.sh"]
-    assert volumes["vol-1"] == {"tag": "replaced-deerflow", "instance": None}
-    assert volumes["vol-2"] == {"tag": "deerflow", "instance": "i-1"}
+    assert volumes["vol-1"] == {"tag": "replaced-deerflow", "instance": None, "blank": "0"}
+    assert volumes["vol-2"] == {"tag": "deerflow", "instance": "i-1", "source": "snap-9"}
 
 
 @posix
@@ -470,6 +591,10 @@ def test_backup_restore_and_teardown_delete_only_what_they_made(deploy):
 
     result, log, volumes = deploy(script="teardown.sh")
     assert result.returncode != 0 and log == [] and list(volumes) == ["vol-1"]
+
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow")
+    assert result.returncode == 0, result.stderr
+    assert log == ["host quiesce.sh", "snapshot", "delete-stack deerflow", "delete-volume vol-1"]
 
 
 @posix
@@ -552,3 +677,542 @@ def test_a_pause_leaves_the_connector_enabled_for_the_next_boot(tmp_path, pause,
     subprocess.run(["bash", str(AWS / "host" / "quiesce.sh")], env=env, capture_output=True, text=True, timeout=60, check=True)
 
     assert calls.read_text().splitlines()[-1] == expected
+
+
+@posix
+def test_teardown_without_a_stack_still_snapshots_the_volume(deploy):
+    deploy()
+    deploy.change(stacks=[], volumes={"vol-1": {"tag": "deerflow", "instance": None}})
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow")
+    assert result.returncode == 0, result.stderr
+    assert log == ["snapshot", "delete-volume vol-1"]
+
+
+@posix
+@pytest.mark.parametrize("broken", [{"FAIL_OP": "cloudformation describe-stacks"}, {"FAIL_OP": "ec2 describe-volumes"}, {"SNAPSHOT_OF": "vol-7"}])
+def test_teardown_keeps_the_volume_unless_every_lookup_and_the_snapshot_hold(deploy, broken):
+    deploy()
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow", **broken)
+    assert result.returncode != 0
+    assert not [entry for entry in log if entry.startswith("delete-volume")]
+    assert list(volumes) == ["vol-1"]
+
+
+@posix
+def test_restore_refuses_a_clone_it_did_not_create(deploy, tmp_path):
+    deploy()
+    deploy(script="backup.sh")
+    deploy("snap-1", script="restore.sh", KEEP="1")
+    result, log, volumes = deploy("snap-1", script="restore.sh", FAIL_STEP="setup.sh")
+    assert result.returncode != 0
+    assert log == []
+    assert sorted(volumes) == ["vol-1", "vol-2"]
+
+
+@posix
+def test_a_failed_restore_removes_only_what_it_created(deploy):
+    deploy()
+    deploy(script="backup.sh")
+    result, log, volumes = deploy("snap-1", script="restore.sh", FAIL_STEP="setup.sh")
+    assert result.returncode != 0
+    assert log[-2:] == ["delete-stack deerflow-restore", "delete-volume vol-2"]
+    assert list(volumes) == ["vol-1"]
+
+
+@posix
+def test_a_retried_rollback_reuses_the_restored_volume(deploy):
+    deploy()
+    deploy("rollback", "snap-9", FAIL_STEP="setup.sh")
+    result, log, volumes = deploy("rollback", "snap-9")
+    assert result.returncode == 0, result.stderr
+    assert not [entry for entry in log if entry.startswith(("create-volume", "detach-volume"))]
+    assert sorted(volumes) == ["vol-1", "vol-2"]
+
+
+@posix
+@pytest.mark.parametrize("ref", ["main", "a" * 39])
+def test_a_malformed_ref_changes_nothing(deploy, ref):
+    deploy()
+    result, log, _ = deploy(REF=ref)
+    assert result.returncode != 0
+    assert log == []
+
+
+@posix
+def test_an_update_that_would_replace_the_instance_is_refused_before_anything_stops(deploy):
+    deploy()
+    result, log, _ = deploy(REPLACES="1")
+    assert result.returncode != 0
+    assert "replace" in result.stderr
+    assert log == []
+
+
+@posix
+def test_a_blank_volume_is_initialized_once(deploy):
+    result, _, volumes = deploy(FAIL_STEP="setup.sh")
+    assert volumes["vol-1"]["blank"] == "1"
+    result, _, volumes = deploy()
+    assert result.returncode == 0, result.stderr
+    assert volumes["vol-1"]["blank"] == "0"
+
+
+def _prepare_volume(tmp_path, probe_status, filesystem="", initialize=()):
+    bin_dir = tmp_path / "volume-bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "volume-calls"
+    export = f"TYPE={filesystem}\\nLABEL=deerflow-data" if filesystem else ""
+    _stub(bin_dir, "blkid", f"""case "$*" in *"-p "*) printf '{export}\\n'; exit {probe_status} ;; *) echo uuid-1 ;; esac""")
+    for name in ("mkfs.ext4", "mount"):
+        _stub(bin_dir, name, f'echo {name} >>"{calls}"')
+    _stub(bin_dir, "mountpoint", "exit 1")
+    _stub(bin_dir, "findmnt", "echo uuid-1")
+    device = tmp_path / "device"
+    device.touch()
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "DEVICE": str(device), "FSTAB": str(tmp_path / "fstab"), "DATA_DIR": str(tmp_path / "data")}
+    (tmp_path / "fstab").touch()
+    result = subprocess.run(["bash", str(AWS / "host" / "prepare-volume.sh"), "vol-1", *initialize], env=env, capture_output=True, text=True, timeout=60)
+    return result, calls.read_text().split() if calls.exists() else []
+
+
+@posix
+@pytest.mark.parametrize(
+    ("status", "filesystem", "initialize"),
+    [(8, "", ("initialize",)), (4, "", ("initialize",)), (2, "", ()), (0, "xfs", ("initialize",))],
+)
+def test_a_volume_that_is_not_proven_blank_or_ours_is_left_alone(tmp_path, status, filesystem, initialize):
+    result, calls = _prepare_volume(tmp_path, status, filesystem, initialize)
+    assert result.returncode != 0
+    assert calls == []
+
+
+@posix
+@pytest.mark.parametrize(("status", "filesystem", "initialize", "expected"), [(2, "", ("initialize",), ["mkfs.ext4", "mount"]), (0, "ext4", (), ["mount"])])
+def test_a_new_blank_volume_and_our_filesystem_are_mounted(tmp_path, status, filesystem, initialize, expected):
+    result, calls = _prepare_volume(tmp_path, status, filesystem, initialize)
+    assert result.returncode == 0, result.stderr
+    assert calls == expected
+
+
+@posix
+def test_reset_removes_the_deny_last(deploy):
+    deploy.change(deny=True, alarm="ALARM", threshold=0.000001)
+    result, log, _ = deploy(script="breaker-reset.sh")
+    assert result.returncode == 0, result.stderr
+    assert log == ["put-alarm", "set-alarm-state", "delete-deny"]
+
+
+@posix
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"FAIL_OP": "ssm get-parameters"},
+        {"FAIL_OP": "cloudwatch put-metric-alarm"},
+        {"FAIL_OP": "cloudwatch set-alarm-state"},
+        {"FAIL_OP": "cloudwatch describe-alarms"},
+        {"FAIL_OP": "cloudwatch get-metric-data"},
+        {"ALARM_AFTER_RESET": "ALARM"},
+        {"ESTIMATE": "25.0"},
+    ],
+)
+def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
+    deploy.change(deny=True, alarm="ALARM")
+    result, log, _ = deploy(script="breaker-reset.sh", **broken)
+    assert result.returncode != 0
+    assert "delete-deny" not in log
+    assert deploy.read()["deny"] is True
+
+
+@posix
+def test_a_trip_during_the_reset_is_not_cleared(deploy):
+    deploy.change(deny=True, alarm="ALARM")
+    result, log, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1")
+    assert result.returncode != 0
+    assert log[-1] == "invoke-breaker"
+    assert deploy.read()["deny"] is True
+
+
+@posix
+@pytest.mark.parametrize("account", [{"FAKE_ACCOUNT": "999999999999"}, {"EXPECTED_ACCOUNT_ID": ""}])
+@pytest.mark.parametrize(
+    ("script", "arguments"),
+    [
+        ("deploy.sh", ()),
+        ("deploy.sh", ("rollback", "snap-9")),
+        ("deploy.sh", ("connector",)),
+        ("teardown.sh", ()),
+        ("restore.sh", ("snap-1",)),
+        ("backup.sh", ()),
+        ("pause.sh", ()),
+        ("breaker-reset.sh", ()),
+        ("breaker/put-alarm.sh", ("10",)),
+        ("bootstrap-iam.sh", ()),
+    ],
+)
+def test_nothing_changes_in_another_account(deploy, tmp_path, script, arguments, account):
+    deploy()
+    deploy(script="backup.sh")
+    deploy.change(deny=True)
+    result, log, volumes = deploy(*arguments, script=script, CONFIRM="deerflow", DAILY_CAP_USD="10", BUDGET_EMAIL="x@example.test", **account)
+    assert result.returncode != 0
+    assert "account" in result.stderr
+    assert log == []
+    assert list(volumes) == ["vol-1"]
+
+
+@posix
+@pytest.mark.parametrize("script", ["deploy.sh", "teardown.sh", "pause.sh"])
+def test_a_stack_that_is_not_ours_is_not_touched(deploy, script):
+    deploy()
+    deploy.change(owner="someone-else")
+    result, log, _ = deploy(script=script, CONFIRM="deerflow")
+    assert result.returncode != 0
+    assert log == []
+
+
+@posix
+def test_deploy_needs_the_session_manager_plugin_before_it_creates_anything(deploy, tmp_path):
+    (tmp_path / "session-manager-plugin").unlink()
+    result, log, _ = deploy(PATH=f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    assert result.returncode != 0
+    assert "session-manager-plugin" in result.stderr
+    assert log == []
+
+
+# ── Acceptance checks: each one must fail on a broken target ────────────────
+
+LOGIN = "https://team.cloudflareaccess.com/cdn-cgi/access/login/app.example.test?kid=aud123&redirect_url=%2F"
+
+
+@posix
+@pytest.mark.parametrize(
+    ("location", "status", "passes"),
+    [
+        (LOGIN, "302", True),
+        (LOGIN, "200", False),
+        (LOGIN.replace("cloudflareaccess.com/", "cloudflareaccess.com.evil.test/"), "302", False),
+        ("https://evil.test/?next=" + LOGIN, "302", False),
+        (LOGIN.replace("kid=aud123", "kid=aud1234"), "302", False),
+        (LOGIN.replace("kid=aud123", "kid=other&x=kid=aud123"), "302", False),
+        (LOGIN.replace("/cdn-cgi/access/login/", "/other/"), "302", False),
+    ],
+)
+def test_public_check_requires_this_applications_login(deploy, location, status, passes):
+    deploy()
+    result, _, _ = deploy("public", script="accept.sh", CURL_LOCATION=location, CURL_STATUS=status)
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+
+
+def _ingress(change=lambda rules: None):
+    access = {"required": True, "teamName": "team", "audTag": ["aud123"]}
+    rules = [{"hostname": "app.example.test", "service": "http://127.0.0.1:2026", "originRequest": {"access": access}}, {"service": "http_status:404"}]
+    change(rules)
+    return {"ingress": rules}
+
+
+@pytest.mark.parametrize(
+    ("change", "passes"),
+    [
+        (lambda rules: None, True),
+        (lambda rules: rules.insert(0, {"service": "http://127.0.0.1:2026"}), False),
+        (lambda rules: rules[-1].update(service="http://127.0.0.1:2026"), False),
+        (lambda rules: rules[0].update(hostname="other.example.test"), False),
+        (lambda rules: rules[0].update(service="http://127.0.0.1:8001"), False),
+        (lambda rules: rules[0]["originRequest"]["access"].update(audTag=["aud123", "other"]), False),
+        (lambda rules: rules[0]["originRequest"]["access"].update(teamName="other"), False),
+        (lambda rules: rules[0].pop("originRequest"), False),
+    ],
+)
+def test_ingress_check_requires_exactly_the_two_rules(tmp_path, change, passes):
+    config = tmp_path / "config.yml"
+    config.write_text(yaml.safe_dump(_ingress(change)), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(AWS / "host" / "check_ingress.py"), str(config), "app.example.test", "team", "aud123"], capture_output=True, text=True, timeout=60)
+    assert (result.returncode == 0) is passes, result.stderr
+
+
+@posix
+@pytest.mark.parametrize("broken", [{"INBOUND_RULES": "1"}, {"PUBLIC_IP": "127.0.0.1"}, {"FAIL_STEP": "bash /opt/deer-flow/deploy/aws/host/checks.sh ingress"}])
+def test_pre_check_fails_on_an_open_instance_or_a_bad_connector(deploy, broken):
+    deploy()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        ports = str(listener.getsockname()[1])
+        healthy, _, _ = deploy("pre", script="accept.sh", CLOSED_PORTS=ports)
+        result, _, _ = deploy("pre", script="accept.sh", CLOSED_PORTS=ports, **broken)
+    assert healthy.returncode == 0, healthy.stderr
+    assert result.returncode != 0
+
+
+@posix
+def test_breaker_check_fails_when_the_models_still_answer(deploy):
+    deploy()
+    result, log, _ = deploy("breaker", script="accept.sh", DENY_IGNORED="1")
+    assert result.returncode != 0
+    assert "both models to be denied" in result.stderr
+    assert "delete-deny" in log
+
+
+@posix
+def test_reboot_check_compares_what_was_recorded_before(deploy):
+    deploy()
+    result, log, _ = deploy("reboot", script="accept.sh")
+    assert result.returncode == 0, result.stderr
+    assert log.index("host restore_marker.py") < log.index("reboot") < log.index("host is-active deerflow-cloudflared")
+
+
+@posix
+@pytest.mark.parametrize("broken", [{"NO_REBOOT": "1"}, {"FAIL_STEP": "restore_marker.py"}, {"FAIL_STEP": "is-active deerflow-cloudflared"}])
+def test_reboot_check_fails_on_a_broken_target(deploy, broken):
+    deploy()
+    result, _, _ = deploy("reboot", script="accept.sh", **broken)
+    assert result.returncode != 0
+
+
+@contextlib.contextmanager
+def _http(respond):
+    """Serve `respond(path, body) -> (status, headers, bytes)` for POST."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            status, headers, body = respond(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]) or 0) or b"{}"), self.headers)
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+DENIED = (403, {"x-amzn-errortype": "AccessDeniedException"}, b'{"message": "with an explicit deny"}')
+ANSWER = (
+    200,
+    {"Content-Type": "application/json"},
+    json.dumps({"output": {"message": {"role": "assistant", "content": [{"text": "a"}]}}, "stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}, "metrics": {"latencyMs": 1}}).encode(),
+)
+
+
+def _container_script(name: str, *arguments, cwd=None, **env):
+    """Run a host check the way checks.sh does, with no real AWS credentials."""
+    clean = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
+    clean.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="x", AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull, AWS_MAX_ATTEMPTS="1", NO_PROXY="*", no_proxy="*", **env)
+    return subprocess.run([sys.executable, str(AWS / "host" / name), *arguments], cwd=cwd, env=clean, capture_output=True, text=True, timeout=120)
+
+
+def _gateway_stream(fault):
+    def respond(path, body, headers):
+        if path.startswith("/model/"):
+            return ANSWER if fault == "direct call allowed" else DENIED
+        assert headers["X-DeerFlow-Internal-Token"] == "secret"
+        assert headers["X-CSRF-Token"] and headers["X-CSRF-Token"] in headers["Cookie"]
+        if path == "/api/threads":
+            return 200, {"Content-Type": "application/json"}, b'{"thread_id": "t1"}'
+        prompt = body["input"]["messages"][0]["content"]
+        nonce = re.search(r"echo (\w+)-", prompt)[1]
+        tool = {"type": "tool", "content": f"{nonce}-42", "status": "success"}
+        if fault == "no tool call":
+            tool = None
+        elif fault == "tool error":
+            tool["status"] = "error"
+        elif fault == "tool did not run":
+            tool["content"] = "command not found"
+        chunks = [{"type": "AIMessageChunk", "id": "m1", "content": text} for text in ("do", "ne")]
+        if fault == "one block":
+            chunks = chunks[:1]
+        events = ([("messages", [tool, {}])] if tool else []) + [("messages", [chunk, {}]) for chunk in chunks]
+        if fault == "run error":
+            events.append(("error", {"message": "boom"}))
+        if fault != "stream cut":
+            events.append(("end", None))
+        stream = "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events)
+        return 200, {"Content-Type": "text/event-stream"}, stream.encode()
+
+    return respond
+
+
+@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "run error", "stream cut", "direct call allowed"])
+def test_chat_check(fault):
+    with _http(_gateway_stream(fault)) as url:
+        result = _container_script("check_chat.py", ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
+    assert (result.returncode == 0) is (fault is None), result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("response", "succeeds", "word"),
+    [(ANSWER, True, "answers"), (DENIED, True, "denied"), ((403, DENIED[1], b'{"message": "not authorized"}'), False, "")],
+)
+def test_model_check(tmp_path, response, succeeds, word):
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"models": [{"name": "m", "model": "profile-1"}]}), encoding="utf-8")
+    with _http(lambda *args: response) as url:
+        result = _container_script("check_models.py", cwd=tmp_path, AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
+    assert (result.returncode == 0) is succeeds, result.stderr
+    assert result.stdout == (f"MODEL m {word}\n" if word else "")
+
+
+@pytest.mark.parametrize("damage", [None, "restore-marker.bin", "restore-marker.enc"])
+def test_restore_marker_check(tmp_path, damage):
+    written = _container_script("restore_marker.py", "write", DEER_FLOW_HOME=str(tmp_path), DEER_FLOW_CREDENTIALS_KEY="")
+    assert written.returncode == 0, written.stderr
+    if damage:
+        (tmp_path / damage).write_bytes(b"damaged")
+    result = _container_script("restore_marker.py", "verify", written.stdout.split()[1], DEER_FLOW_HOME=str(tmp_path), DEER_FLOW_CREDENTIALS_KEY="")
+    assert (result.returncode == 0) is (damage is None), result.stderr
+
+
+SANDBOX_PROVIDER = """
+import os, subprocess
+
+
+class Sandbox:
+    def execute_command(self, command):
+        environment = {"PATH": os.environ["SANDBOX_PATH"], "http_proxy": os.environ["PROXY"], "FAULT": os.environ.get("FAULT", "")}
+        if environment["FAULT"] == "leaked credentials":
+            environment["AWS_ACCESS_KEY_ID"] = "x"
+        return subprocess.run(["bash", "-c", command], env=environment, capture_output=True, text=True, timeout=60).stdout
+
+
+class Provider:
+    def acquire(self, *args, **kwargs):
+        return "s"
+
+    def get(self, sandbox_id):
+        return Sandbox()
+
+    def release(self, sandbox_id):
+        pass
+
+
+def get_sandbox_provider():
+    return Provider()
+"""
+
+# A sandbox has no route out except the proxy.
+SANDBOX_CURL = """
+import os, subprocess, sys
+
+args, fault, url = sys.argv[1:], os.environ["FAULT"], next(a for a in sys.argv[1:] if a.startswith("http"))
+direct = "*" in args
+if url.startswith("https://pypi.org"):
+    print("CODE=200", end="")
+elif direct:
+    print("CODE=200" if fault == "direct route" else "CODE=000", end="")
+elif fault in ("proxy dead", "proxy forwards", "target answers 403"):
+    print({"proxy dead": "CODE=000", "proxy forwards": "ok\\nCODE=200", "target answers 403": "Forbidden\\nCODE=403"}[fault], end="")
+else:
+    os.execv(os.environ_get_curl, ["curl", *args])
+"""
+
+
+@contextlib.contextmanager
+def _sandbox_proxy():
+    """The sandbox network proxy itself, so that its refusals are the real ones."""
+    loop = asyncio.new_event_loop()
+    server = loop.run_until_complete(asyncio.start_server(network_proxy.handle_proxy, "127.0.0.1", 0))
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        loop.call_soon_threadsafe(server.close)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=10)
+
+
+@posix
+@pytest.mark.parametrize("fault", [None, "proxy dead", "proxy forwards", "target answers 403", "direct route", "blind tcp probe", "leaked credentials"])
+def test_sandbox_check(tmp_path, fault):
+    package = tmp_path / "stub" / "deerflow" / "sandbox"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package.parent / "__init__.py").touch()
+    (package / "sandbox_provider.py").write_text(SANDBOX_PROVIDER, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "curl.py").write_text(SANDBOX_CURL.replace("os.environ_get_curl", repr(shutil.which("curl"))), encoding="utf-8")
+    _stub(bin_dir, "curl", f'exec "{sys.executable}" "{tmp_path / "curl.py"}" "$@"')
+    with socket.socket() as target, _sandbox_proxy() as proxy:
+        target.bind(("127.0.0.1", 0))
+        target.listen(20)
+        # `timeout` is the TCP probe: only the proxy's address can be opened.
+        _stub(bin_dir, "timeout", f'[ "$FAULT" = "direct route" ] && exit 0\n[ "$FAULT" != "blind tcp probe" ] && [[ "$*" == *"/{proxy.rsplit(":", 1)[1]}"* ]]')
+        url = f"http://127.0.0.1:{target.getsockname()[1]}/health"
+        result = _container_script("check_sandbox.py", url, PYTHONPATH=str(tmp_path / "stub"), SANDBOX_PATH=f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin", PROXY=proxy, FAULT=fault or "")
+    assert (result.returncode == 0) is (fault is None), result.stdout + result.stderr
+
+
+@posix
+@pytest.mark.parametrize("fault", [None, "nginx cannot run wget", "nginx reaches metadata"])
+def test_nginx_metadata_check_needs_a_working_probe(tmp_path, fault):
+    _stub(
+        tmp_path,
+        "docker",
+        """case "$*" in
+inspect*) echo 172.30.0.2 ;;
+*"127.0.0.1:2026/health"*) [ "$FAULT" != "nginx cannot run wget" ] ;;
+*169.254.169.254*wget* | *wget*169.254.169.254*) [ "$FAULT" = "nginx reaches metadata" ] ;;
+esac""",
+    )
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "FAULT": fault or ""}
+    result = subprocess.run(["bash", str(AWS / "host" / "checks.sh"), "sandbox"], env=env, capture_output=True, text=True, timeout=60)
+    assert (result.returncode == 0) is (fault is None), result.stderr
+
+
+# ── Publication ─────────────────────────────────────────────────────────────
+
+
+def _repo(tmp_path, commits):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.test", *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("branch", "base")
+    for message, files in commits:
+        for path, text in files.items():
+            target = repo / path
+            if text is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "--allow-empty", "-m", message)
+    return repo
+
+
+@posix
+@pytest.mark.parametrize(
+    ("commits", "strings", "passes"),
+    [
+        ([("code", {"a.txt": "hello"})], "secret.example\n", True),
+        ([("code", {"a.txt": "see Secret.Example"})], "secret.example\n", False),
+        ([("add", {"a.txt": "secret.example"}), ("remove", {"a.txt": None})], "secret.example\n", False),
+        ([("about secret.example", {"a.txt": "hello"})], "secret.example\n", False),
+        ([("add", {"docs/deploy/deerflow-aws-design.md": "x"}), ("remove", {"docs/deploy/deerflow-aws-design.md": None})], "secret.example\n", False),
+        ([("code", {"a.txt": "hello"})], "", False),
+        ([("code", {"a.txt": "hello"})], "\n# comment only\n", False),
+        ([("code", {"a.txt": "hello"})], None, False),
+    ],
+)
+def test_publish_check(tmp_path, commits, strings, passes):
+    repo = _repo(tmp_path, commits)
+    listed = tmp_path / "private.txt"
+    if strings is not None:
+        listed.write_text(strings, encoding="utf-8")
+    result = subprocess.run(["bash", str(AWS / "check-publish.sh"), "base", "HEAD"], cwd=repo, env={**os.environ, "PRIVATE_STRINGS": str(listed)}, capture_output=True, text=True, timeout=60)
+    assert (result.returncode == 0) is passes, result.stdout + result.stderr
+    assert "secret.example" not in (result.stdout + result.stderr).lower()

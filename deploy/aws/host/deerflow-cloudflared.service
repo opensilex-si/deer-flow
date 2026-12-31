@@ -6,6 +6,8 @@ Requires=docker.service
 RequiresMountsFor=/data
 
 [Service]
+# The AWS CLI is a snap on Ubuntu.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 RuntimeDirectory=cloudflared
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/local/lib/deerflow/cloudflared-config.sh

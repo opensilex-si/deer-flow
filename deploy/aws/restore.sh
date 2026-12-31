@@ -17,27 +17,28 @@ expect="$HOME/.deerflow-deploy/$snapshot.expect"
 [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "bad checksum in $expect"
 clone="$STACK-restore"
 
+# A clone left by an earlier run is not this run's to change or delete.
+state=$(stack_state "$clone")
+left=$(data_volume "$clone")
+[ "$state" = absent ] && [ -z "$left" ] ||
+    die "stack $clone or its volume already exists; remove it with: STACK=$clone CONFIRM=$clone teardown.sh"
+
+RUN_RECORD=$(mktemp)
 cleanup() {
     [ "${KEEP:-0}" = 1 ] && { echo "kept stack $clone and its volume"; return; }
-    if stack_exists "$clone"; then
-        local instance
-        instance=$(stack_output "$clone" InstanceId)
-        if [[ $instance == i-* ]]; then
-            aws ec2 modify-instance-attribute --instance-id "$instance" --no-disable-api-termination
-        fi
-        aws cloudformation delete-stack --stack-name "$clone"
-        aws cloudformation wait stack-delete-complete --stack-name "$clone"
-    fi
-    local volume left
-    left=$(data_volume "$clone")
-    for volume in $left; do
-        aws ec2 wait volume-available --volume-ids "$volume"
-        aws ec2 delete-volume --volume-id "$volume"
+    if grep -qx "stack $clone" "$RUN_RECORD"; then delete_stack "$clone"; fi
+    local volume
+    # shellcheck disable=SC2013 # volume ids have no spaces
+    for volume in $(sed -n 's/^volume //p' "$RUN_RECORD"); do
+        delete_volume "$volume"
     done
+    rm -f "$RUN_RECORD"
 }
 trap cleanup EXIT
 
-create_or_update_stack "$clone"
+require_ref
+plan_stack "$clone"
+apply_stack "$clone"
 instance=$(stack_output "$clone" InstanceId)
 wait_for_ssm "$instance"
 volume=$(ensure_data_volume "$clone" "$instance" "$snapshot")

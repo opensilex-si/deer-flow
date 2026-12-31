@@ -2,7 +2,7 @@
 # Prepare the host and start DeerFlow from the checkout this file is in. Run as
 # root. Safe to run twice.
 #
-#   setup.sh <data-volume-id>
+#   setup.sh <data-volume-id> [initialize]
 set -euo pipefail
 
 VOLUME_ID=${1:?usage: setup.sh <data-volume-id>}
@@ -10,23 +10,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
 export DEBIAN_FRONTEND=noninteractive
 
-# ── Data volume ──────────────────────────────────────────────────────────────
-device="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${VOLUME_ID/-/}"
-for _ in $(seq 60); do
-    [ -e "$device" ] && break
-    sleep 2
-done
-[ -e "$device" ] || { echo "data volume $VOLUME_ID is not attached" >&2; exit 1; }
-if ! blkid "$device" >/dev/null; then
-    mkfs.ext4 -L deerflow-data "$device"
-fi
-uuid=$(blkid -s UUID -o value "$device")
-if ! grep -q " /data " /etc/fstab; then
-    echo "UUID=$uuid /data ext4 defaults,nofail 0 2" >>/etc/fstab
-fi
-mkdir -p /data
-mountpoint -q /data || mount /data
-[ "$(findmnt -n -o UUID /data)" = "$uuid" ] || { echo "/data is not volume $VOLUME_ID" >&2; exit 1; }
+bash "$REPO/deploy/aws/host/prepare-volume.sh" "$VOLUME_ID" "${2:-}"
 mkdir -p /data/deer-flow /data/docker /data/config
 touch /data/config/.deerflow-data
 

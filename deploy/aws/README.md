@@ -29,9 +29,14 @@ Put the other settings in `deploy/aws/site.env`. Git ignores this file. A value
 in it overrides your environment.
 
 ```bash
+EXPECTED_ACCOUNT_ID=<12 digit account id>         # no script changes another account
 REPO_URL=https://github.com/<owner>/<fork>.git   # the host clones this
 REF=<full 40-character commit id>
+INSTANCE_TYPE=c7g.2xlarge                         # arm64 only, see "Instance size"
 ```
+
+Owner steps read `EXPECTED_ACCOUNT_ID` too. In CloudShell, set it on the command
+line.
 
 Run the commands below from the repository root.
 
@@ -43,7 +48,8 @@ Owner steps need the owner identity, for example CloudShell or
 1. **Owner, AWS.** Review and run the one-time setup, for example in CloudShell:
 
    ```bash
-   DAILY_CAP_USD=10 BUDGET_EMAIL=<address> bash deploy/aws/bootstrap-iam.sh
+   EXPECTED_ACCOUNT_ID=<account id> DAILY_CAP_USD=10 BUDGET_EMAIL=<address> \
+     bash deploy/aws/bootstrap-iam.sh
    ```
 
    Then activate the `app` cost allocation tag in Billing.
@@ -60,7 +66,8 @@ Owner steps need the owner identity, for example CloudShell or
 3. **Owner, AWS.** Run `bootstrap-iam.sh` again with the Cloudflare values:
 
    ```bash
-   DAILY_CAP_USD=10 BUDGET_EMAIL=<address> PUBLIC_HOSTNAME=<hostname> \
+   EXPECTED_ACCOUNT_ID=<account id> DAILY_CAP_USD=10 BUDGET_EMAIL=<address> \
+     PUBLIC_HOSTNAME=<hostname> \
      ACCESS_TEAM=<team> ACCESS_AUD=<aud> TUNNEL_ID=<tunnel id> \
      TUNNEL_CREDENTIALS_FILE=<path to the credentials json> \
      bash deploy/aws/bootstrap-iam.sh
@@ -73,7 +80,10 @@ Owner steps need the owner identity, for example CloudShell or
    ```
 
    If the first creation fails, the stack stays in `ROLLBACK_COMPLETE`. Delete
-   it before you try again.
+   it before you try again. If it is denied, check these two permissions first.
+   `policies/deploy.json` does not grant them, and whether CloudFormation needs
+   them for this template is not verified: `ec2:AssociateIamInstanceProfile` and
+   `ec2:DescribeLaunchTemplateVersions`.
 
 5. **Create the admin account** through a port forward, before anything can reach
    the site from outside. Use the instance id that `deploy.sh` printed.
@@ -85,12 +95,14 @@ Owner steps need the owner identity, for example CloudShell or
    ```
 
    Open <http://localhost:2026/setup>, create the account, then close the session.
-6. **Start the connector and check the host.** Then reboot the instance and run
-   the checks again.
+6. **Start the connector and check the host.** `reboot` records a marker file and
+   the admin accounts, restarts the instance and compares them. It also requires
+   that the connector starts by itself.
 
    ```bash
    bash deploy/aws/deploy.sh connector
    bash deploy/aws/accept.sh pre
+   bash deploy/aws/accept.sh reboot
    ```
 
 7. **Owner: test the spend cutoff.** This denies both models for a few minutes.
@@ -107,8 +119,15 @@ Owner steps need the owner identity, for example CloudShell or
    bash deploy/aws/restore.sh <snapshot id>
    ```
 
-   If your computer stops during the test, delete the `deerflow-restore` stack
-   and its volume by hand. The second host costs money while it runs.
+   `restore.sh` removes only what it created, and refuses to start when a clone
+   is already there. If your computer stopped during a test, or you ran it with
+   `KEEP=1`, remove the clone:
+
+   ```bash
+   STACK=deerflow-restore CONFIRM=deerflow-restore bash deploy/aws/teardown.sh
+   ```
+
+   The second host costs money while it runs.
 
 9. **Publish, only after steps 6 to 8 pass.**
 
@@ -121,8 +140,9 @@ If a check fails after step 9, delete the DNS record.
 
 ## Update
 
-An update closes the site, takes a snapshot and deploys `REF`. It refuses while a
-run is active. Set `DROP_RUNS=1` to lose the active runs instead.
+An update first plans the change, and refuses one that would replace the
+instance. Then it refuses while a run is active, closes the site, takes a
+snapshot and deploys `REF`. Set `DROP_RUNS=1` to lose the active runs instead.
 
 Set `REF` in `site.env` to the new commit id, then:
 
@@ -142,6 +162,9 @@ bash deploy/aws/deploy.sh rollback <snapshot id>
 bash deploy/aws/accept.sh host
 bash deploy/aws/deploy.sh connector
 ```
+
+A second run with the same snapshot keeps the volume that the first one restored.
+Set `FRESH=1` to restore the snapshot again.
 
 **A rollback after the site reopened loses every write made since the
 snapshot.** The replaced volume is kept with the tag
@@ -192,9 +215,33 @@ To remove the cutoff, the owner runs:
 bash deploy/aws/breaker-reset.sh
 ```
 
-It also re-arms the alarm. If the cost of the current day is still above the cap,
-the alarm trips again. To change the cap, run `bootstrap-iam.sh` with a new
+It re-arms the alarm, and removes the cutoff only when the alarm is healthy and
+the estimate for the last day is below the cap. While the cost of the day is
+above the cap, the cutoff stays. To change the cap, run `bootstrap-iam.sh` with a new
 `DAILY_CAP_USD`.
+
+## Instance size
+
+`INSTANCE_TYPE` takes any arm64 type. Changing it on a running stack stops and
+starts the instance, and does not replace it. The prices here are for the
+default.
+
+For 4 vCPU and 16 GB, for example `t4g.xlarge` (about $98 a month on demand),
+set `sandbox.replicas: 2` in `config.overlay.yaml`. Each sandbox may use 2 CPUs
+and 2 GB, and the default keeps 3. Keep one Gateway worker and the default
+subagent concurrency. A `t4g` instance runs on CPU credits: long builds and busy
+sandboxes are billed above its baseline. This size is not load tested.
+
+## Publish the code to a public fork
+
+The design document stays private. Publish a fresh branch that holds only the
+implementation commits, and check it before the push. The list holds one private
+string per line, for example the account id and hostnames. Keep it outside the
+repository.
+
+```bash
+PRIVATE_STRINGS=~/.deerflow-deploy/private-strings bash deploy/aws/check-publish.sh origin/main
+```
 
 ## Teardown
 
@@ -202,7 +249,9 @@ the alarm trips again. To change the cap, run `bootstrap-iam.sh` with a new
 CONFIRM=deerflow bash deploy/aws/teardown.sh
 ```
 
-This takes a final snapshot, then deletes the stack and the data volume.
+This takes a final snapshot, then deletes the stack and the data volume. It
+deletes a volume only when a completed snapshot of that volume exists. When the
+stack is already gone, it still snapshots and deletes the volume.
 All snapshots stay and cost $0.05 per GB a month until you delete them: the final
 one, and earlier daily, update and backup snapshots. A `replaced-` volume from a
 rollback also stays. After a paused deployment, run `pause.sh resume` first,

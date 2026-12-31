@@ -46,6 +46,7 @@
   {"policy": "deploy", "action": "ssm:StartSession", "resource": "arn:aws:ssm:us-east-1::document/AWS-StartNonInteractiveCommand", "context": {}, "allowed": true},
   {"policy": "deploy", "action": "ssm:StartSession", "resource": "arn:aws:ssm:us-east-1::document/AWS-RunShellScript", "context": {}, "allowed": false},
   {"policy": "deploy", "action": "ec2:DescribeInstances", "resource": "*", "context": {}, "allowed": true},
+ {"policy": "deploy", "action": "ec2:CreateTags", "resource": "arn:aws:ec2:us-east-1:111122223333:volume/vol-1", "context": {"aws:ResourceTag/app": "deerflow", "aws:TagKeys": "deerflow-blank"}, "allowed": true},
  {"policy": "deploy", "action": "ec2:CreateTags", "resource": "arn:aws:ec2:us-east-1:111122223333:volume/vol-1", "context": {"aws:ResourceTag/app": "deerflow", "aws:TagKeys": "deerflow-data"}, "allowed": true},
  {"policy": "deploy", "action": "ec2:CreateTags", "resource": "arn:aws:ec2:us-east-1:111122223333:volume/vol-1", "context": {"aws:ResourceTag/app": "deerflow", "aws:TagKeys": "app"}, "allowed": false},
  {"policy": "deploy", "action": "ec2:CreateTags", "resource": "arn:aws:ec2:us-east-1:111122223333:volume/vol-2", "context": {"aws:ResourceTag/app": "other", "aws:TagKeys": "deerflow-data"}, "allowed": false},

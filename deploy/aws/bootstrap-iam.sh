@@ -4,7 +4,7 @@
 # the snapshot policy, the budget and the SSM parameters. Safe to run twice; run
 # it again to add the Cloudflare values once they exist.
 #
-# Required:  DAILY_CAP_USD=10 BUDGET_EMAIL=<address>
+# Required:  EXPECTED_ACCOUNT_ID=<12 digits> DAILY_CAP_USD=10 BUDGET_EMAIL=<address>
 # Optional:  MONTHLY_BUDGET_USD (default 232 + 30 x DAILY_CAP_USD)
 # Cloudflare (all optional on the first run):
 #            PUBLIC_HOSTNAME, ACCESS_TEAM (without .cloudflareaccess.com),
@@ -12,13 +12,14 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
-export AWS_PAGER=""
+# shellcheck source=deploy/aws/common.sh
+. "$HERE/common.sh"
 : "${DAILY_CAP_USD:?set DAILY_CAP_USD, for example 10}"
 : "${BUDGET_EMAIL:?set BUDGET_EMAIL}"
 MONTHLY_BUDGET_USD=${MONTHLY_BUDGET_USD:-$((232 + 30 * DAILY_CAP_USD))}
 
-account=$(aws sts get-caller-identity --query Account --output text)
+require_account
+account=$EXPECTED_ACCOUNT_ID
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -109,10 +110,11 @@ bash "$HERE/breaker/put-alarm.sh" "$DAILY_CAP_USD"
 # ── Daily snapshots of the data volume, keep 7 ───────────────────────────────
 aws iam get-role --role-name AWSDataLifecycleManagerDefaultRole >/dev/null 2>&1 ||
     aws dlm create-default-role >/dev/null
+dlm_role=$(aws iam get-role --role-name AWSDataLifecycleManagerDefaultRole --query Role.Arn --output text)
 existing=$(aws dlm get-lifecycle-policies --target-tags deerflow-data=deerflow --query 'Policies[0].PolicyId' --output text)
 if [ "$existing" = "None" ] || [ -z "$existing" ]; then
     aws dlm create-lifecycle-policy --description "DeerFlow data volume daily snapshots" --state ENABLED \
-        --execution-role-arn "arn:aws:iam::$account:role/AWSDataLifecycleManagerDefaultRole" \
+        --execution-role-arn "$dlm_role" \
         --tags app=deerflow --policy-details '{
           "PolicyType": "EBS_SNAPSHOT_MANAGEMENT",
           "ResourceTypes": ["VOLUME"],

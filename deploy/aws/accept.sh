@@ -6,7 +6,9 @@
 #   accept.sh breaker   check 5 (owner: admin credentials)
 #   accept.sh public    check 7, after the DNS route
 #
-# Check 6 is restore.sh. Check 4 also wants a reboot, then `pre` again.
+#   accept.sh reboot    check 4 across a reboot, with the site open
+#
+# Check 6 is restore.sh.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,23 +26,10 @@ pre() {
     echo "== 1. connector config and closed ports"
     inbound=$(aws ec2 describe-security-groups --group-ids "$group" --query 'length(SecurityGroups[0].IpPermissions)' --output text)
     [ "$inbound" = 0 ] || fail "the security group has inbound rules"
-    run_on_host "$instance" "set -euo pipefail
-python3 - <<'PY'
-import subprocess, yaml
-def parameter(name):
-    command = ['aws', 'ssm', 'get-parameter', '--region', 'us-east-1', '--name', '/deerflow/' + name, '--query', 'Parameter.Value', '--output', 'text']
-    return subprocess.check_output(command, text=True).strip()
-rules = [r for r in yaml.safe_load(open('/run/cloudflared/config.yml'))['ingress'] if 'hostname' in r]
-assert rules, 'no hostname rule'
-for rule in rules:
-    access = rule['originRequest']['access']
-    assert access == {'required': True, 'teamName': parameter('access-team'), 'audTag': [parameter('access-aud')]}, access
-print('ok: the connector requires the Access token of this application')
-PY
-systemctl is-active deerflow-cloudflared"
+    run_on_host "$instance" "bash $checks ingress"
     ip=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
     if [ "$ip" != None ]; then
-        for port in 22 80 443 2026 8001; do
+        for port in ${CLOSED_PORTS:-22 80 443 2026 8001}; do
             ! python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)' "$ip" "$port" 2>/dev/null ||
                 fail "port $port is open"
         done
@@ -48,7 +37,7 @@ systemctl is-active deerflow-cloudflared"
     echo "ok: no inbound rules, ports time out"
 
     host_checks
-    echo "checks 1-4 passed. Reboot and run again, then check 5, then restore.sh."
+    echo "checks 1-4 passed. Then: accept.sh reboot, check 5, restore.sh."
 }
 
 host_checks() {
@@ -133,8 +122,24 @@ breaker() {
     echo "check 5 passed; the alarm is back at $cap dollars"
 }
 
+login_redirect() { # location team audience
+    python3 - "$@" <<'PY'
+import sys, urllib.parse
+
+location, team, audience = sys.argv[1:]
+url = urllib.parse.urlsplit(location)
+ok = (
+    url.scheme == "https"
+    and url.netloc == f"{team}.cloudflareaccess.com"
+    and url.path.startswith("/cdn-cgi/access/login/")
+    and urllib.parse.parse_qs(url.query).get("kid") == [audience]
+)
+sys.exit(0 if ok else 1)
+PY
+}
+
 public() {
-    local host team audience path forged headers location values
+    local host team audience path forged headers code location values
     # shellcheck disable=SC2016 # expands on the host
     values=$(run_on_host "$(stack_output "$STACK" InstanceId)" 'for name in hostname access-team access-aud; do
 echo "VALUE $name $(aws ssm get-parameter --region us-east-1 --name /deerflow/$name --query Parameter.Value --output text)"
@@ -146,10 +151,12 @@ done' | tr -d '\r')
     echo "== 7. anonymous and forged requests"
     for path in / /api/v1/auth/setup-status; do
         for forged in "" "Cf-Access-Jwt-Assertion: forged"; do
-            headers=$(curl -sS -o /dev/null -D - --max-time 30 ${forged:+-H "$forged"} "https://$host$path")
-            location=$(tr -d '\r' <<<"$headers" | sed -n 's/^[Ll]ocation: //p')
-            [[ $location == "https://$team.cloudflareaccess.com/"* ]] || fail "$path does not redirect to the Access login"
-            [[ $location == *"kid=$audience"* ]] || fail "$path redirects for another Access application"
+            headers=$(curl -sS -o /dev/null -D - --max-time 30 ${forged:+-H "$forged"} "https://$host$path" | tr -d '\r')
+            code=$(awk 'NR == 1 { print $2 }' <<<"$headers")
+            location=$(sed -n 's/^[Ll]ocation: //p' <<<"$headers")
+            [[ $code == 30[12378] ]] || fail "$path answers $code, not a redirect"
+            login_redirect "$location" "$team" "$audience" ||
+                fail "$path does not redirect to the login of this Access application"
             echo "ok: $path ${forged:+with a forged token }redirects to the login"
         done
     done
@@ -164,10 +171,49 @@ If anything fails, delete the DNS record.
 EOT
 }
 
+# The host restarts and must come back by itself: same data, same admins, and the
+# connector running without anyone starting it.
+reboot_check() {
+    local instance marker recorded sha admins boot new=""
+    instance=$(stack_output "$STACK" InstanceId)
+    marker="docker exec -i -w /app/backend -e PYTHONPATH=. deer-flow-gateway .venv/bin/python - %s </opt/deer-flow/deploy/aws/host/restore_marker.py
+bash $checks admin | sed 's/^/ADMIN /'"
+    # shellcheck disable=SC2059
+    recorded=$(run_on_host "$instance" "set -euo pipefail
+$(printf "$marker" write)
+sync" | tr -d '\r')
+    sha=$(sed -n 's/^SHA //p' <<<"$recorded")
+    admins=$(sed -n 's/^ADMIN //p' <<<"$recorded")
+    [ -n "$sha" ] && [ -n "$admins" ] || fail "could not record the marker and the admin"
+    # shellcheck disable=SC2016 # expands on the host
+    boot_id() {
+        run_on_host "$instance" 'echo "BOOT $(cat /proc/sys/kernel/random/boot_id)"' | tr -d '\r' | sed -n 's/^BOOT //p'
+    }
+    boot=$(boot_id)
+    [ -n "$boot" ] || fail "could not read the boot id"
+    aws ec2 reboot-instances --instance-ids "$instance"
+    for _ in $(seq 60); do
+        sleep 10
+        new=$(boot_id 2>/dev/null) || continue
+        [ -z "$new" ] || [ "$new" = "$boot" ] || break
+    done
+    [ -n "$new" ] && [ "$new" != "$boot" ] || fail "the host did not restart"
+    # shellcheck disable=SC2059
+    recorded=$(run_on_host "$instance" "set -euo pipefail
+for _ in \$(seq 60); do docker exec deer-flow-gateway true 2>/dev/null && break; sleep 10; done
+$(printf "$marker" "verify $sha")" | tr -d '\r')
+    [ "$(sed -n 's/^ADMIN //p' <<<"$recorded")" = "$admins" ] || fail "the admin accounts changed over the reboot"
+    # shellcheck disable=SC2016 # expands on the host
+    run_on_host "$instance" 'for _ in $(seq 60); do systemctl is-active --quiet deerflow-cloudflared && break; sleep 10; done
+systemctl is-active deerflow-cloudflared'
+    echo "the reboot check passed: same data and admins, and the connector came back"
+}
+
 case ${1:-} in
 pre) pre ;;
+reboot) reboot_check ;;
 host) host_checks ;;
 breaker) breaker ;;
 public) public ;;
-*) die "usage: accept.sh pre|host|breaker|public" ;;
+*) die "usage: accept.sh pre|host|reboot|breaker|public" ;;
 esac

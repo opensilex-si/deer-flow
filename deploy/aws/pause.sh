@@ -15,6 +15,7 @@ pause | resume) ;;
 *) die "usage: pause.sh [resume]" ;;
 esac
 
+require_session_plugin
 instance=$(stack_output "$STACK" InstanceId)
 state=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].State.Name' --output text)
 

@@ -6,7 +6,9 @@ set -euo pipefail
 
 THRESHOLD=${1:?usage: put-alarm.sh <dollars-per-day>}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+# shellcheck source=deploy/aws/common.sh
+. "$HERE/../common.sh"
+require_account
 
 parameter() {
     aws ssm get-parameter --name "/deerflow/$1" --query Parameter.Value --output text

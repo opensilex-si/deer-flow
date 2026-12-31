@@ -40,15 +40,12 @@ done
 printf '%s' "$status" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("needs_setup") is False else 1)' ||
     refuse "the app still asks for first-time setup"
 
-python3 - "$TUNNEL_CONFIG" <<'PY' || refuse "the connector config does not require an Access token"
-import sys, yaml
-
-config = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
-rules = [rule for rule in config["ingress"] if "hostname" in rule]
-ok = bool(rules)
-for rule in rules:
-    access = rule.get("originRequest", {}).get("access", {})
-    tags = access.get("audTag") or []
-    ok = ok and access.get("required") is True and bool(access.get("teamName")) and len(tags) == 1 and bool(tags[0])
-sys.exit(0 if ok else 1)
-PY
+export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
+parameter() {
+    aws ssm get-parameter --name "/deerflow/$1" --query Parameter.Value --output text
+}
+hostname=$(parameter hostname)
+team=$(parameter access-team)
+audience=$(parameter access-aud)
+python3 "$(dirname "${BASH_SOURCE[0]}")/check_ingress.py" "$TUNNEL_CONFIG" "$hostname" "$team" "$audience" ||
+    refuse "the connector config does not require an Access token"
