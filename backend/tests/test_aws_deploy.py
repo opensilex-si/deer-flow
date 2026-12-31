@@ -25,11 +25,15 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from botocore.client import BaseClient
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
 
-from deerflow.agents.lead_agent.agent import make_lead_agent
+from deerflow.agents.lead_agent.agent import build_middlewares, make_lead_agent
+from deerflow.agents.thread_state import ThreadState
 from deerflow.community.aio_sandbox import network_proxy
-from deerflow.config.app_config import AppConfig, reset_app_config
+from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.prompt_overlay import PromptOverlay
 from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.models import create_chat_model
@@ -255,6 +259,88 @@ def test_a_tool_added_later_keeps_the_arguments_of_its_branches(tmp_path, monkey
     assert sorted(sent_schema.get("required", [])) == (["id", "name"] if keyword == "allOf" else [])
     assert keyword in specs["mcp_find"]["description"]
     assert tool.args_schema == original
+
+
+# ── Claude thinking blocks ──────────────────────────────────────────────────
+# Claude binds a thinking block to everything sent before it, and refuses a
+# request in which that content changed.
+
+CLAUDE = ["claude-sonnet-5-6", "claude-haiku-5-5"]
+
+
+def _claude_chat(monkeypatch, tmp_path, name, turns, **summarization):
+    """Every request of one chat through the real lead chain, with each model call answered as Claude does with thinking."""
+    _requests_sent_to_bedrock(monkeypatch, tmp_path)
+    sent: list[dict] = []
+    wanted = iter([step < calls for calls in turns for step in range(calls + 1)])
+
+    def answer(client, operation, params):
+        assert operation == "Converse"
+        sent.append(json.loads(json.dumps(params, default=str)))
+        content = [{"text": "ok"}]
+        if "toolConfig" in params:
+            step = len(sent)
+            content = [{"reasoningContent": {"reasoningText": {"text": "hm", "signature": f"signature-{step}"}}}]
+            content.append({"toolUse": {"toolUseId": f"call-{step}", "name": "fetch_document", "input": {"number": step}}} if next(wanted) else {"text": "done"})
+        return {"output": {"message": {"role": "assistant", "content": content}}, "stopReason": "end_turn", "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}, "metrics": {"latencyMs": 1}}
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", answer)
+    config = AppConfig.from_file(str(tmp_path / "config.yaml"))
+    for model in config.models:
+        model.request_admission = None  # its 20 requests a minute would stall the chat
+    for key, value in summarization.items():
+        setattr(config.summarization, key, value)
+    set_app_config(config)
+    agent = create_agent(
+        model=create_chat_model(name, app_config=config, attach_tracing=False),
+        tools=[StructuredTool.from_function(lambda number: f"document {number}: " + "alpha beta gamma delta " * 480, name="fetch_document", description="Fetch a document.")],
+        middleware=build_middlewares(config={"configurable": {}}, model_name=name, app_config=config, memory_enabled=False, owns_agent_skill_projection=False),
+        state_schema=ThreadState,
+        system_prompt="Answer from the documents.",
+        checkpointer=InMemorySaver(),
+    )
+
+    async def chat():
+        for turn in range(len(turns)):
+            context = {"thread_id": "t1", "run_id": f"run-{turn}", "app_config": config}
+            await agent.ainvoke({"messages": [HumanMessage(content=[{"type": "text", "text": f"question {turn}"}], id=f"question-{turn}")]}, {"configurable": {"thread_id": "t1"}}, context=context)
+
+    asyncio.run(chat())
+    return sent
+
+
+def _content_before_each_thinking_block(request: dict) -> dict[str, list]:
+    before = [request.get("system"), request["toolConfig"]]
+    found = {}
+    for message in request["messages"]:
+        for block in message["content"]:
+            if "reasoningContent" in block:
+                found[block["reasoningContent"]["reasoningText"]["signature"]] = list(before)
+            before.append((message["role"], block))
+    return found
+
+
+@pytest.mark.parametrize("name", CLAUDE)
+def test_a_long_claude_chat_keeps_the_content_before_each_thinking_block(tmp_path, monkeypatch, name):
+    requests = [request for request in _claude_chat(monkeypatch, tmp_path, name, turns=[14, 4]) if "toolConfig" in request]
+
+    assert len(requests) == 20
+    first_seen: dict[str, list] = {}
+    for number, request in enumerate(requests):
+        for signature, before in _content_before_each_thinking_block(request).items():
+            assert first_seen.setdefault(signature, before) == before, f"call {number} changed the content before {signature}"
+    assert len(first_seen) == 19
+
+
+@pytest.mark.parametrize("name", CLAUDE)
+def test_claude_drops_a_thinking_block_whose_history_was_compacted(tmp_path, monkeypatch, name):
+    sent = _claude_chat(monkeypatch, tmp_path, name, turns=[6], max_trigger_tokens=8000)
+
+    before = [_content_before_each_thinking_block(request) for request in sent if "toolConfig" in request]
+    assert any(later[signature] != earlier[signature] for earlier, later in zip(before, before[1:]) for signature in earlier.keys() & later.keys()), "nothing was compacted"
+    for request in sent:
+        fields = request.get("additionalModelRequestFields")
+        assert fields == {"thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}, "anthropic_beta": ["thinking-binding-controls-2026-08-01"]}
 
 
 # ── Start guard and connector config ────────────────────────────────────────
