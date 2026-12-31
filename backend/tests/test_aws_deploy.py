@@ -465,6 +465,9 @@ _REASONING_SHAPES = {
     "wrapped mixed snake": (_wrapped({**_TEXT, **_SNAKE}), [_TEXT, _CAMEL], [_TEXT], {}),
     "wrapped mixed camel": (_wrapped({**_CAMEL, **_TEXT}), [_CAMEL, _TEXT], [_TEXT], {}),
     "wrapped between siblings": (_wrapped({**_GUARD, **_SNAKE, **_TEXT}), [_GUARD, _CAMEL, _TEXT], [_GUARD, _TEXT], {}),
+    "wrapped with an index": ({**_wrapped(_SNAKE), "index": 0}, [_CAMEL], [], {}),
+    "bare with an index": ({**_SNAKE, "index": 0}, [{**_CAMEL, "index": 0}], [], {}),
+    "other spelling of type": ({"type_": "thinking", "thinking": "marker", "signature": "signature-of-sonnet"}, [_CAMEL], [], {}),
     "typed tool result": (
         {"type": "server_tool_result", "tool_use_id": "server-1", "content": [_wrapped({**_TEXT, **_SNAKE})]},
         [_tool_result([_TEXT, _CAMEL])],
