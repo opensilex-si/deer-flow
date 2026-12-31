@@ -2143,8 +2143,10 @@ def _gateway_stream(fault):
         elif fault == "tool did not run":
             tool["content"] = "command not found"
         chunks = [{"type": "AIMessageChunk", "id": "m1", "content": text} for text in ("do", "ne")]
-        if fault == "one block" or (fault == "no second answer" and not nonce):
+        if fault == "one block" or (fault == "no second answer" and not nonce) or (fault == "short first answer" and nonce):
             chunks = chunks[:1]
+        if fault == "no first answer" and nonce:
+            chunks = []
         events = ([("messages", [tool, {}])] if tool else []) + [("messages", [chunk, {}]) for chunk in chunks]
         if fault == "run error":
             events.append(("error", {"message": "boom"}))
@@ -2164,12 +2166,13 @@ def _site_config(tmp_path, models):
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"models": models}), encoding="utf-8")
 
 
-@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "no second answer", "run error", "model refused", "stream cut", "direct call allowed"])
+@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "short first answer", "no first answer", "no second answer", "run error", "model refused", "stream cut", "direct call allowed"])
 def test_chat_check(tmp_path, fault):
     _site_config(tmp_path, [{"name": "m", "base_model_id": "vendor.m"}])
     with _http(_gateway_stream(fault)) as url:
         result = _container_script("check_chat.py", cwd=tmp_path, ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
-    assert (result.returncode == 0) is (fault is None), result.stdout + result.stderr
+    # A one-sentence answer may arrive in one piece; only the long turn shows streaming.
+    assert (result.returncode == 0) is (fault in (None, "short first answer")), result.stdout + result.stderr
     if fault == "model refused":
         assert f"the run failed: error: {REFUSAL}" in result.stderr, result.stderr
 
