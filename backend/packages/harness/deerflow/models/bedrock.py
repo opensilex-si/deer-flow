@@ -5,22 +5,36 @@ from collections.abc import Iterator
 from typing import Any
 
 from langchain_aws import ChatBedrockConverse
-from langchain_aws.chat_models.bedrock_converse import _snake_to_camel_keys
+from langchain_aws.chat_models.bedrock_converse import _snake_to_camel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
 _ROOT_COMBINATORS = ("oneOf", "anyOf", "allOf", "not")
 _REASONING_TYPES = ("thinking", "redacted_thinking", "reasoning_content", "reasoning")
+# Members that hold further blocks: a wrapper's value and a tool result's content.
+_BLOCK_CARRIERS = ("value", "content", "toolResult")
 
 
-def _is_reasoning(block: Any) -> bool:
-    if not isinstance(block, dict):
-        return False
-    # The adapter renames keys like this before it reads them.
-    block = _snake_to_camel_keys(block)
-    if block.get("type") == "non_standard":
-        block = block.get("value")
-    return isinstance(block, dict) and (block.get("type") in _REASONING_TYPES or "reasoningContent" in block)
+def _without_reasoning(content: Any) -> Any:
+    """A copy of message content without its reasoning, or None if a block held nothing else.
+
+    Reasoning is a block of a reasoning type or a ``reasoningContent`` member,
+    in the content itself or in a block that carries other blocks.
+    """
+    if isinstance(content, list):
+        return [kept for block in content if (kept := _without_reasoning(block)) is not None]
+    if not isinstance(content, dict):
+        return content
+    if content.get("type") in _REASONING_TYPES:
+        return None
+    kept = {}
+    for key, value in content.items():
+        # The adapter renames keys like this before it reads them.
+        name = _snake_to_camel(key)
+        if name == "reasoningContent" or (name in _BLOCK_CARRIERS and (value := _without_reasoning(value)) is None):
+            continue
+        kept[key] = value
+    return kept if kept.keys() - {"type"} else None
 
 
 def _without_root_combinators(spec: dict) -> dict:
@@ -71,7 +85,7 @@ class GuardedChatBedrockConverse(ChatBedrockConverse):
             if isinstance(message, AIMessage) and isinstance(message.content, list):
                 author = message.response_metadata.get("model_name")
                 if author != model and (author or self.provider != "anthropic"):
-                    message = message.model_copy(update={"content": [block for block in message.content if not _is_reasoning(block)]})
+                    message = message.model_copy(update={"content": _without_reasoning(message.content)})
             own.append(message)
         return own
 
