@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from langchain.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import BaseChatOpenAI
+from pydantic import TypeAdapter
 
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
@@ -862,10 +863,11 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         model_class = with_token_admission(model_class)
     model_instance = model_class(**effective_model_settings)
 
-    if "disable_streaming" in effective_model_settings:
-        # ChatBedrockConverse recomputes this after validation for application
-        # inference profile ARNs, discarding the configured value.
-        model_instance.disable_streaming = effective_model_settings["disable_streaming"]
+    if "disable_streaming" in effective_model_settings and any(base.__name__ == "ChatBedrockConverse" for base in model_class.__mro__):
+        # It recomputes the flag after validation for application inference
+        # profile ARNs, discarding the configured value.
+        field = type(model_instance).model_fields["disable_streaming"]
+        model_instance.disable_streaming = TypeAdapter(field.annotation).validate_python(effective_model_settings["disable_streaming"])
 
     if translate_context_window:
         # Applied *after* construction and merged into the provider's inferred

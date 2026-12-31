@@ -224,20 +224,35 @@ def test_context_window_merges_into_inferred_profile(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("configured", [False, True])
-def test_explicit_disable_streaming_survives_provider_override(monkeypatch, configured):
-    """Some providers recompute the flag after validation (ChatBedrockConverse does
-    for application inference profile ARNs). The operator's setting must win."""
+@pytest.mark.parametrize(("configured", "expected"), [(False, False), (True, True), ("true", True), ("tool_calling", "tool_calling")])
+def test_bedrock_keeps_the_configured_disable_streaming(monkeypatch, configured, expected):
+    """ChatBedrockConverse recomputes the flag after validation for application
+    inference profile ARNs. The operator's setting must win."""
+    from langchain_aws import ChatBedrockConverse
 
-    class _OverridingChatModel(FakeChatModel):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.disable_streaming = not configured
+    model = ModelConfig(
+        name="pinned",
+        use="langchain_aws:ChatBedrockConverse",
+        model="arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/pinned",
+        provider="anthropic",
+        base_model_id="anthropic.claude-sonnet-5-6",
+        region_name="us-east-1",
+        disable_streaming=configured,
+    )
+    _patch_factory(monkeypatch, _make_app_config([model]), model_class=ChatBedrockConverse)
 
-    model = ModelConfig(name="pinned", use="langchain_openai:ChatOpenAI", model="pinned", disable_streaming=configured)
-    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_OverridingChatModel)
+    assert factory_module.create_chat_model(name="pinned", attach_tracing=False).disable_streaming == expected
 
-    assert factory_module.create_chat_model(name="pinned").disable_streaming is configured
+
+def test_disable_streaming_of_other_providers_stays_as_they_parsed_it(monkeypatch):
+    """The quoted value must reach the field as the boolean the provider parsed:
+    the string "true" would not be `is True` anywhere downstream."""
+    from langchain_openai import ChatOpenAI
+
+    model = ModelConfig(name="quoted", use="langchain_openai:ChatOpenAI", model="quoted", api_key="x", disable_streaming="true")
+    _patch_factory(monkeypatch, _make_app_config([model]), model_class=ChatOpenAI)
+
+    assert factory_module.create_chat_model(name="quoted", attach_tracing=False).disable_streaming is True
 
 
 def test_unset_context_window_leaves_profile_unset(monkeypatch):
