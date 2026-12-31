@@ -224,6 +224,22 @@ def test_context_window_merges_into_inferred_profile(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_explicit_disable_streaming_survives_provider_override(monkeypatch, configured):
+    """Some providers recompute the flag after validation (ChatBedrockConverse does
+    for application inference profile ARNs). The operator's setting must win."""
+
+    class _OverridingChatModel(FakeChatModel):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.disable_streaming = not configured
+
+    model = ModelConfig(name="pinned", use="langchain_openai:ChatOpenAI", model="pinned", disable_streaming=configured)
+    _patch_factory(monkeypatch, _make_app_config([model]), model_class=_OverridingChatModel)
+
+    assert factory_module.create_chat_model(name="pinned").disable_streaming is configured
+
+
 def test_unset_context_window_leaves_profile_unset(monkeypatch):
     """No declared window -> no invented profile; fraction triggers degrade
     with a warning instead of silently assuming a capacity."""

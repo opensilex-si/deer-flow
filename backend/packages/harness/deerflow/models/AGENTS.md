@@ -33,6 +33,9 @@ transport, so they check the payload that DeerFlow sends.
   are built. An explicit user model choice is authorized as given and is not
   replaced by the default when it is denied.
 - **A missing provider module raises an install hint**, not a bare import error.
+- **A configured `disable_streaming` is reapplied after construction.** Bedrock
+  Converse recomputes it for application inference profile ARNs and turns
+  streaming off for models it does not list.
 
 ## Request admission and retries
 

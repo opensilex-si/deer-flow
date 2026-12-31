@@ -862,6 +862,11 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         model_class = with_token_admission(model_class)
     model_instance = model_class(**effective_model_settings)
 
+    if "disable_streaming" in effective_model_settings:
+        # ChatBedrockConverse recomputes this after validation for application
+        # inference profile ARNs, discarding the configured value.
+        model_instance.disable_streaming = effective_model_settings["disable_streaming"]
+
     if translate_context_window:
         # Applied *after* construction and merged into the provider's inferred
         # profile: passing ``profile`` to the constructor would REPLACE the whole
