@@ -53,5 +53,7 @@
  {"policy": "deploy", "action": "ec2:CreateTags", "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-2", "context": {"aws:ResourceTag/app": "other", "aws:TagKeys": "deerflow-data"}, "allowed": false},
  {"policy": "deploy", "action": "ec2:DescribeInstanceAttribute", "resource": "arn:aws:ec2:us-east-1:111122223333:instance/i-1", "context": {"aws:ResourceTag/app": "deerflow"}, "allowed": true},
  {"policy": "instance", "action": "kms:Decrypt", "resource": "arn:aws:kms:us-east-1:111122223333:key/k-1", "context": {"kms:ViaService": "ssm.us-east-1.amazonaws.com"}, "allowed": true},
- {"policy": "instance", "action": "kms:Decrypt", "resource": "arn:aws:kms:us-east-1:111122223333:key/k-1", "context": {}, "allowed": false}
+ {"policy": "instance", "action": "kms:Decrypt", "resource": "arn:aws:kms:us-east-1:111122223333:key/k-1", "context": {}, "allowed": false},
+ {"policy": "deploy", "action": "cloudformation:SetStackPolicy", "resource": "arn:aws:cloudformation:us-east-1:111122223333:stack/deerflow/abc", "context": {}, "allowed": true},
+ {"policy": "deploy", "action": "cloudformation:SetStackPolicy", "resource": "arn:aws:cloudformation:us-east-1:111122223333:stack/other-project/abc", "context": {}, "allowed": false}
 ]

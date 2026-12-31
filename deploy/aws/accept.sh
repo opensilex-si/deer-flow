@@ -70,10 +70,12 @@ breaker() {
     local instance cap started model_ids
     instance=$(stack_output "$STACK" InstanceId)
     cap=$(aws ssm get-parameter --name /deerflow/daily-cap --query Parameter.Value --output text)
-    denied() { aws iam get-role-policy --role-name deerflow-instance --policy-name deerflow-breaker-deny >/dev/null 2>&1; }
+    denied() { [ -n "$(deny_policies)" ]; }
 
     echo "== 5. breaker"
-    ! denied || fail "a deny is already on the role; run breaker-reset.sh"
+    local trips
+    trips=$(deny_policies) || fail "cannot list the policies of the instance role"
+    [ -z "$trips" ] || fail "a deny is already on the role; run breaker-reset.sh"
     [ "$(models "$instance" | grep -c ' answers$')" = 2 ] || fail "both models must answer first"
 
     # The same metrics the alarm reads, one profile at a time. Written again

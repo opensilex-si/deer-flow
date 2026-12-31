@@ -32,7 +32,7 @@ in it overrides your environment.
 EXPECTED_ACCOUNT_ID=<12 digit account id>         # no script changes another account
 REPO_URL=https://github.com/<owner>/<fork>.git   # the host clones this
 REF=<full 40-character commit id>
-INSTANCE_TYPE=c7g.2xlarge                         # arm64, at creation, see "Instance size"
+INSTANCE_TYPE=t4g.xlarge                          # arm64, at creation, see "Instance size"
 ```
 
 Owner steps read `EXPECTED_ACCOUNT_ID` too. In CloudShell, set it on the command
@@ -200,7 +200,8 @@ Estimates in us-east-1, per month:
 | Alarm and SSM parameters | under $1 |
 
 A replaced volume from a rollback adds its own cost until you delete it. A
-running host costs about $232 a month before model calls.
+running `c7g.2xlarge` host costs about $232 a month before model calls, see
+"Instance size" for `t4g.xlarge`.
 
 ## Spend limits and breaker reset
 
@@ -216,9 +217,21 @@ bash deploy/aws/breaker-reset.sh
 ```
 
 It re-arms the alarm, and removes the cutoff only when the alarm is healthy and
-the estimate for the last day is below the cap. While the cost of the day is
-above the cap, the cutoff stays. To change the cap, run `bootstrap-iam.sh` with a new
-`DAILY_CAP_USD`.
+the metric data for the last day is complete and below the cap. While the cost of
+the day is above the cap, the cutoff stays. To change the cap, run
+`bootstrap-iam.sh` with a new `DAILY_CAP_USD`.
+
+Missing metric data keeps the cutoff. After a whole day with the cutoff on, or
+with no model calls, there is no data. Confirm in the CloudWatch console that the
+`AWS/Bedrock` metrics show no calls in the last 24 hours, then run:
+
+```bash
+NO_USAGE=1 bash deploy/aws/breaker-reset.sh
+```
+
+Each trip adds its own policy, `deerflow-breaker-deny-<request id>`, to the role
+`deerflow-instance`. The reset removes only the trips it listed. If the alarm
+trips again during a reset, the new policy stays and the command fails.
 
 ## Instance size
 
@@ -226,7 +239,7 @@ above the cap, the cutoff stays. To change the cap, run `bootstrap-iam.sh` with 
 the type, and an update keeps the type and the image of the running instance.
 
 ```bash
-bash deploy/aws/deploy.sh resize t4g.xlarge      # and back: resize c7g.2xlarge
+bash deploy/aws/deploy.sh resize c7g.2xlarge     # and back: resize t4g.xlarge
 bash deploy/aws/accept.sh public                 # confirm the login page from outside
 ```
 
@@ -235,7 +248,9 @@ run is active (`DROP_RUNS=1` loses those runs), and it refuses a type of another
 architecture. It stops the connector and Docker, snapshots the data volume and
 updates the stack with the previous template and parameters, so only the type
 changes. It refuses a change set that could replace the instance for any other
-reason. Then it confirms the metadata firewall, starts the connector through its
+reason. Before any update, the scripts set a stack policy that denies the
+replacement and the deletion of the instance. It stops an update that
+CloudFormation decides at execution would replace the instance. Then it confirms the metadata firewall, starts the connector through its
 start guard and checks it. A connector that was closed before the resize stays
 closed.
 
@@ -254,13 +269,14 @@ What AWS documents about a change of type:
   does not replace keeps the instance id. The EC2 guide says this in so many
   words only for hibernation.
 
-No resize has run on real AWS. The prices here are for the default.
+No resize has run on real AWS.
 
-For 4 vCPU and 16 GB, for example `t4g.xlarge` (about $98 a month on demand),
-`config.overlay.yaml` sets `sandbox.replicas: 2`, which suits both sizes for a
-few users: each sandbox may use 2 CPUs and 2 GB. Keep one Gateway worker and the
-default subagent concurrency. A `t4g` instance runs on CPU credits: long builds and busy
-sandboxes are billed above its baseline. This size is not load tested.
+`t4g.xlarge` has 4 vCPU and 16 GB and costs about $98 a month on demand.
+`c7g.2xlarge`, the template default, has 8 vCPU and 16 GB. `config.overlay.yaml`
+sets `sandbox.replicas: 2`, which suits both for a few users: each sandbox may
+use 2 CPUs and 2 GB. Keep one Gateway worker and the default subagent
+concurrency. A `t4g` instance runs on CPU credits: long builds and busy
+sandboxes are billed above its baseline. Neither size is load tested.
 
 ## Publish the code to a public fork
 

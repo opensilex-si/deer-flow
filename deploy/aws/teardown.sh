@@ -15,7 +15,9 @@ if [ -n "$volume" ]; then
     if [ "$state" != absent ]; then
         instance=$(stack_output "$STACK" InstanceId)
         # A setup that failed before the checkout left nothing to stop.
-        run_on_host "$instance" "q=/opt/deer-flow/deploy/aws/host/quiesce.sh
+        # set -e, or a refused quiesce would be hidden by the status of sync.
+        run_on_host "$instance" "set -e
+q=/opt/deer-flow/deploy/aws/host/quiesce.sh
 [ ! -f \$q ] || DROP_RUNS=${DROP_RUNS:-0} bash \$q
 sync"
     fi

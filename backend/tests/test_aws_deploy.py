@@ -17,6 +17,7 @@ import threading
 from fnmatch import fnmatchcase
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -247,7 +248,7 @@ def test_policy_cases_catch_a_widened_policy(name):
 # ── Spend cutoff ────────────────────────────────────────────────────────────
 
 
-def test_breaker_denies_model_calls_on_the_instance_role(monkeypatch):
+def test_each_trip_denies_model_calls_under_its_own_policy_name(monkeypatch):
     handler = _load("breaker/handler")
     written = []
 
@@ -256,10 +257,15 @@ def test_breaker_denies_model_calls_on_the_instance_role(monkeypatch):
             written.append(kwargs)
 
     monkeypatch.setenv("ROLE_NAME", "deerflow-instance")
-    handler.handler({}, None, iam=Iam())
+    # Lambda keeps the request id when it retries one trip.
+    for request in ("trip-1", "trip-1", "trip-2"):
+        handler.handler({}, SimpleNamespace(aws_request_id=request), iam=Iam())
 
-    assert [call["RoleName"] for call in written] == ["deerflow-instance"]
-    assert json.loads(written[0]["PolicyDocument"]) == check_policies.DENY
+    assert [call["RoleName"] for call in written] == ["deerflow-instance"] * 3
+    assert all(json.loads(call["PolicyDocument"]) == check_policies.DENY for call in written)
+    names = [call["PolicyName"] for call in written]
+    assert names[0] == names[1] != names[2]
+    assert all(name.startswith("deerflow-breaker-deny-") for name in names)
 
 
 def test_alarm_prices_every_token_kind_of_both_profiles():
@@ -339,7 +345,7 @@ import jmespath
 
 path = Path(os.environ["FAKE_STATE"])
 state = json.loads(path.read_text()) if path.exists() else {"stacks": [], "volumes": {}, "log": []}
-for key, value in (("snapshots", {}), ("owner", "deerflow"), ("deny", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1)):
+for key, value in (("snapshots", {}), ("owner", "deerflow"), ("denies", []), ("policy", None), ("update_failed", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1)):
     state.setdefault(key, value)
 args = sys.argv[1:]
 op = " ".join(args[:2])
@@ -409,8 +415,21 @@ elif op == "cloudformation describe-change-set":
         out = "FAILED\\tThe submitted information didn't contain changes."
     else:
         out = "CREATE_COMPLETE\\tNone"
+elif op == "cloudformation set-stack-policy":
+    state["policy"] = json.loads(option("--stack-policy-body"))
 elif op == "cloudformation execute-change-set":
     state["log"].append("update-stack")
+    # A Conditional change that CloudFormation turns into a replacement.
+    if os.environ.get("REPLACES_AT_EXECUTE"):
+        kept = any(
+            s["Effect"] == "Deny" and "Update:Replace" in s["Action"] and s["Resource"] == "LogicalResourceId/Instance"
+            for s in (state["policy"] or {}).get("Statement", [])
+        )
+        state["update_failed"] = kept
+        if not kept:
+            state["log"].append("replaced-instance")
+elif op == "cloudformation wait" and args[2] == "stack-update-complete" and state["update_failed"]:
+    done(255)
 elif op == "cloudformation delete-stack":
     state["log"].append(f"delete-stack {option('--stack-name')}")
     state["stacks"].remove(option("--stack-name"))
@@ -483,18 +502,16 @@ elif op == "ssm get-parameters":
     out = "None"
 elif op == "lambda get-function":
     out = "arn:breaker"
-elif op == "lambda invoke":
-    state["deny"] = True
-    state["log"].append("invoke-breaker")
-elif op == "iam get-role-policy":
-    if not state["deny"]:
-        print("An error occurred (NoSuchEntity): none", file=sys.stderr)
-        done(254)
+elif op == "iam list-role-policies":
+    out = "\t".join(jmespath.search(query, {"PolicyNames": state["denies"]}))
 elif op == "iam delete-role-policy":
-    state["deny"] = False
-    state["log"].append("delete-deny")
+    state["denies"].remove(option("--policy-name"))
+    state["log"].append(f"delete {option('--policy-name')}")
     if os.environ.get("TRIPS_DURING_DELETE"):
+        state["denies"].append("deerflow-breaker-deny-new")
         state["alarm"] = "ALARM"
+    if os.environ.get("INTERRUPTED_AT_DELETE"):
+        done(130)
 elif op == "cloudwatch put-metric-alarm":
     state["threshold"] = json.loads(option("--cli-input-json"))["Threshold"]
     state["log"].append("put-alarm")
@@ -508,7 +525,9 @@ elif op == "cloudwatch describe-alarms" and "StateValue" in query:
 elif op == "cloudwatch describe-alarms":
     out = "s-id\\th-id"
 elif op == "cloudwatch get-metric-data":
-    out = os.environ.get("ESTIMATE", "0.5")
+    estimate = os.environ.get("ESTIMATE", "0.5")
+    result = {"Id": "dollars", "StatusCode": os.environ.get("METRIC_STATUS", "Complete"), "Values": [] if estimate == "None" else [float(estimate)]}
+    out = "\t".join(str(item) for item in jmespath.search(query, {"MetricDataResults": [result]}))
 elif op == "cloudwatch get-metric-statistics":
     out = "5.0"
 elif op == "cloudwatch describe-alarm-history":
@@ -531,14 +550,15 @@ elif op == "ssm start-session":
     if step == "VALUE":
         out = "VALUE hostname app.example.test\\nVALUE access-team team\\nVALUE access-aud aud123\\n"
     if step.endswith("checks.sh models"):
-        denies = state["deny"] and not os.environ.get("DENY_IGNORED")
+        denies = state["denies"] and not os.environ.get("DENY_IGNORED")
         out = "".join(f"MODEL {name} {'denied' if denies else 'answers'}\\n" for name in ("sonnet", "haiku"))
         if state["threshold"] < 1:
-            state["deny"], state["alarm"] = True, "ALARM"
+            state["denies"], state["alarm"] = ["deerflow-breaker-deny-trip"], "ALARM"
     failed = step == os.environ.get("FAIL_STEP")
-    if os.environ.get("NO_REPO"):
-        # A host whose setup never got to the checkout. Its script really runs.
-        failed = subprocess.run(["bash", "-euc", script], capture_output=True).returncode != 0
+    if os.environ.get("HOST_ROOT"):
+        # The script really runs, with the shell options the host uses: none.
+        script = script.replace("/opt/deer-flow", os.environ["HOST_ROOT"])
+        failed = subprocess.run(["bash", "-c", script], capture_output=True).returncode != 0
     out += "DEERFLOW_RC=" + ("1" if failed else "0")
 elif op.split()[1] in ("describe-vpcs", "describe-subnets", "describe-instances", "get-parameter"):
     out = "x"
@@ -738,12 +758,24 @@ def test_teardown_keeps_the_volume_unless_every_lookup_and_the_snapshot_hold(dep
 
 
 @posix
-@pytest.mark.skipif(Path("/opt/deer-flow").exists(), reason="the script would reach a real checkout")
-def test_teardown_removes_a_host_that_never_got_the_code(deploy):
+def test_teardown_removes_a_host_that_never_got_the_code(deploy, tmp_path):
     deploy()
-    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow", NO_REPO="1")
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow", HOST_ROOT=str(tmp_path / "no-checkout"))
     assert result.returncode == 0, result.stderr
     assert "delete-volume vol-1" in log and volumes == {}
+
+
+@posix
+def test_teardown_stops_when_the_host_refuses_to_close(deploy, tmp_path):
+    deploy()
+    # quiesce.sh exits 1 while a run is active.
+    checkout = tmp_path / "checkout"
+    (checkout / "deploy" / "aws" / "host").mkdir(parents=True)
+    (checkout / "deploy" / "aws" / "host" / "quiesce.sh").write_text("exit 1\n", encoding="utf-8")
+    result, log, volumes = deploy(script="teardown.sh", CONFIRM="deerflow", HOST_ROOT=str(checkout))
+    assert result.returncode != 0
+    assert log == ["host quiesce.sh"]
+    assert list(volumes) == ["vol-1"]
 
 
 @posix
@@ -793,6 +825,20 @@ def test_an_update_that_would_replace_the_instance_is_refused_before_anything_st
     assert result.returncode != 0
     assert "replace" in result.stderr
     assert log == []
+
+
+@posix
+@pytest.mark.parametrize("command", [(), ("resize", "t4g.xlarge")])
+def test_an_update_runs_only_under_a_policy_that_keeps_the_instance(deploy, command):
+    deploy()
+    result, log, _ = deploy(*command, FAIL_OP="cloudformation set-stack-policy")
+    assert result.returncode != 0
+    assert log == []
+
+    # CloudFormation decides at execution that the Conditional change replaces.
+    result, log, _ = deploy(*command, REPLACES_AT_EXECUTE="1")
+    assert result.returncode != 0
+    assert "update-stack" in log and "replaced-instance" not in log
 
 
 @posix
@@ -912,12 +958,15 @@ def test_a_new_blank_volume_and_our_filesystem_are_mounted(tmp_path, status, fil
     assert calls == expected
 
 
+DENY_NAME = "deerflow-breaker-deny-old"
+
+
 @posix
 def test_reset_removes_the_deny_last(deploy):
-    deploy.change(deny=True, alarm="ALARM", threshold=0.000001)
+    deploy.change(denies=[DENY_NAME], alarm="ALARM", threshold=0.000001)
     result, log, _ = deploy(script="breaker-reset.sh")
     assert result.returncode == 0, result.stderr
-    assert log == ["put-alarm", "set-alarm-state", "delete-deny"]
+    assert log == ["put-alarm", "set-alarm-state", f"delete {DENY_NAME}"]
 
 
 @posix
@@ -929,25 +978,39 @@ def test_reset_removes_the_deny_last(deploy):
         {"FAIL_OP": "cloudwatch set-alarm-state"},
         {"FAIL_OP": "cloudwatch describe-alarms"},
         {"FAIL_OP": "cloudwatch get-metric-data"},
+        {"FAIL_OP": "iam list-role-policies"},
         {"ALARM_AFTER_RESET": "ALARM"},
         {"ESTIMATE": "25.0"},
+        {"ESTIMATE": "25.0", "NO_USAGE": "1"},
+        {"ESTIMATE": "None"},
+        {"METRIC_STATUS": "PartialData"},
+        {"METRIC_STATUS": "InternalError", "ESTIMATE": "None", "NO_USAGE": "1"},
     ],
 )
 def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
-    deploy.change(deny=True, alarm="ALARM")
+    deploy.change(denies=[DENY_NAME], alarm="ALARM")
     result, log, _ = deploy(script="breaker-reset.sh", **broken)
     assert result.returncode != 0
-    assert "delete-deny" not in log
-    assert deploy.read()["deny"] is True
+    assert deploy.read()["denies"] == [DENY_NAME]
 
 
 @posix
-def test_a_trip_during_the_reset_is_not_cleared(deploy):
-    deploy.change(deny=True, alarm="ALARM")
-    result, log, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1")
+def test_a_day_without_usage_resets_only_when_the_owner_says_so(deploy):
+    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    result, _, _ = deploy(script="breaker-reset.sh", ESTIMATE="None")
+    assert result.returncode != 0 and "NO_USAGE=1" in result.stderr
+    result, _, _ = deploy(script="breaker-reset.sh", ESTIMATE="None", NO_USAGE="1")
+    assert result.returncode == 0, result.stderr
+    assert deploy.read()["denies"] == []
+
+
+@posix
+@pytest.mark.parametrize("interrupted", [{}, {"INTERRUPTED_AT_DELETE": "1"}])
+def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
+    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1", **interrupted)
     assert result.returncode != 0
-    assert log[-1] == "invoke-breaker"
-    assert deploy.read()["deny"] is True
+    assert deploy.read()["denies"] == ["deerflow-breaker-deny-new"]
 
 
 @posix
@@ -970,7 +1033,7 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy):
 def test_nothing_changes_in_another_account(deploy, tmp_path, script, arguments, account):
     deploy()
     deploy(script="backup.sh")
-    deploy.change(deny=True)
+    deploy.change(denies=["deerflow-breaker-deny-old"])
     result, log, volumes = deploy(*arguments, script=script, CONFIRM="deerflow", DAILY_CAP_USD="10", BUDGET_EMAIL="x@example.test", **account)
     assert result.returncode != 0
     assert "account" in result.stderr
@@ -1068,7 +1131,7 @@ def test_breaker_check_fails_when_the_models_still_answer(deploy):
     result, log, _ = deploy("breaker", script="accept.sh", DENY_IGNORED="1")
     assert result.returncode != 0
     assert "both models to be denied" in result.stderr
-    assert "delete-deny" in log
+    assert "delete deerflow-breaker-deny-trip" in log
 
 
 @posix

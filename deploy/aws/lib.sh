@@ -75,12 +75,20 @@ REPLACEMENTS="Changes[?ResourceChange.ResourceType=='AWS::EC2::Instance' && Reso
   && !(ResourceChange.Details[?Target.RequiresRecreation!='Never' && Target.Name!='InstanceType']))
 ].ResourceChange.LogicalResourceId"
 
+# The change set guard reads a plan, and CloudFormation can still decide at
+# execution that a Conditional change replaces. This policy refuses that.
+STACK_POLICY='{"Statement":[
+{"Effect":"Allow","Action":"Update:*","Principal":"*","Resource":"*"},
+{"Effect":"Deny","Action":["Update:Replace","Update:Delete"],"Principal":"*","Resource":"LogicalResourceId/Instance"}]}'
+
 # Make a change set for an existing stack, without executing it. Sets PLAN to
 # `none` or its name. Refuses to replace the instance.
 plan_change() { # stack create-change-set-arguments...
     local status reason replaced
     PLAN="deerflow-$(date +%s)-$$"
     local change=(--stack-name "$1" --change-set-name "$PLAN")
+    aws cloudformation set-stack-policy --stack-name "$1" --stack-policy-body "$STACK_POLICY" ||
+        die "cannot set the stack policy that keeps the instance; not updating $1"
     shift
     aws cloudformation create-change-set "${change[@]}" "$@" >/dev/null
     # The waiter also fails when there is nothing to change.
