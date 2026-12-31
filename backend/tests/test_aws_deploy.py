@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import http.client
 import importlib.util
 import json
@@ -432,18 +433,64 @@ def test_reasoning_with_no_recorded_model_goes_to_claude_only(tmp_path, monkeypa
     assert history[1].content[0] == thinking
 
 
-_MARKED = {"reasoning_text": {"text": "marker", "signature": "signature-of-wrapped"}}
-_REASONING_SHAPES = {"wrapped": {"type": "non_standard", "value": {"reasoning_content": _MARKED}}, "bare": {"reasoning_content": _MARKED}}
+_REASONING = {"text": "marker", "signature": "signature-of-sonnet"}
+_SNAKE = {"reasoning_content": {"reasoning_text": _REASONING}}
+_CAMEL = {"reasoningContent": {"reasoningText": _REASONING}}
+_TEXT = {"text": "visible answer"}
+_GUARD = {"guardContent": {"text": {"text": "visible guard"}}}
+_V1 = {"output_version": "v1", "model_provider": "bedrock_converse"}
 
 
-def _tool_turn_sent(monkeypatch, tmp_path, name, block, transport) -> list[dict]:
+def _wrapped(value: dict) -> dict:
+    return {"type": "non_standard", "value": value}
+
+
+def _tool_result(content: list) -> dict:
+    return {"toolResult": {"toolUseId": "server-1", "content": content, "status": "success"}}
+
+
+# Every place the adapter takes reasoning from: the stored block, what the model
+# that wrote it is sent, what any other model is sent, and the message's metadata.
+_REASONING_SHAPES = {
+    "typed thinking": ({"type": "thinking", "thinking": "marker", "signature": "signature-of-sonnet"}, [_CAMEL], [], {}),
+    "typed snake": ({"type": "reasoning_content", "reasoning_content": _REASONING}, [_CAMEL], [], {}),
+    "typed camel": ({"type": "reasoning_content", "reasoningContent": _REASONING}, [_CAMEL], [], {}),
+    "bare snake": (_SNAKE, [_CAMEL], [], {}),
+    "bare camel": (_CAMEL, [_CAMEL], [], {}),
+    "bare redacted": ({"reasoning_content": {"redacted_content": "marker"}}, [{"reasoningContent": {"redactedContent": "marker"}}], [], {}),
+    "bare mixed snake": ({**_TEXT, **_SNAKE}, [{**_TEXT, **_CAMEL}], [_TEXT], {}),
+    "bare mixed camel": ({**_CAMEL, **_TEXT}, [{**_CAMEL, **_TEXT}], [_TEXT], {}),
+    "wrapped snake": (_wrapped(_SNAKE), [_CAMEL], [], {}),
+    "wrapped camel": (_wrapped(_CAMEL), [_CAMEL], [], {}),
+    "wrapped mixed snake": (_wrapped({**_TEXT, **_SNAKE}), [_TEXT, _CAMEL], [_TEXT], {}),
+    "wrapped mixed camel": (_wrapped({**_CAMEL, **_TEXT}), [_CAMEL, _TEXT], [_TEXT], {}),
+    "wrapped between siblings": (_wrapped({**_GUARD, **_SNAKE, **_TEXT}), [_GUARD, _CAMEL, _TEXT], [_GUARD, _TEXT], {}),
+    "typed tool result": (
+        {"type": "server_tool_result", "tool_use_id": "server-1", "content": [_wrapped({**_TEXT, **_SNAKE})]},
+        [_tool_result([_TEXT, _CAMEL])],
+        [_tool_result([_TEXT])],
+        {},
+    ),
+    "native tool result": ({"tool_result": {"tool_use_id": "server-1", "content": [_SNAKE, _TEXT], "status": "success"}}, [_tool_result([_CAMEL, _TEXT])], [_tool_result([_TEXT])], {}),
+    "v1 reasoning": ({"type": "reasoning", "reasoning": "marker", "extras": {"signature": "signature-of-sonnet"}}, [_CAMEL], [], _V1),
+    "v1 wrapped thinking": (_wrapped({"type": "thinking", "thinking": "marker", "signature": "signature-of-sonnet"}), [_CAMEL], [], _V1),
+    "v1 wrapped mixed": (_wrapped({**_TEXT, **_SNAKE}), [{**_TEXT, **_CAMEL}], [_TEXT], _V1),
+    "v1 wrapped twice": (_wrapped(_wrapped({**_TEXT, **_SNAKE})), [_TEXT, _CAMEL], [_TEXT], _V1),
+    # The adapter sends no reasoning for this one, but the text has to survive.
+    "text with a reasoning member": ({"type": "text", **_TEXT, **_SNAKE}, [_TEXT], [_TEXT], {}),
+}
+_TOOL_USE = {"toolUse": {"toolUseId": "call-1", "name": "fetch_document", "input": {}}}
+
+
+def _tool_turn_sent(monkeypatch, tmp_path, name, block, transport, metadata=None) -> list[dict]:
     """The assistant content sent to `name` for a tool turn that Sonnet wrote as `block`."""
     sent, model = _reasoning_models(monkeypatch, tmp_path)
     fetch = StructuredTool.from_function(lambda: "document", name="fetch_document", description="Fetch a document.")
     author = model("claude-sonnet-5-6").base_model_id
     call = {"name": "fetch_document", "args": {}, "id": "call-1"}
-    answer = AIMessage(content=[block], tool_calls=[call], response_metadata={"model_name": author})
+    answer = AIMessage(content=[block], tool_calls=[call], response_metadata={"model_name": author, **(metadata or {})})
     history = [HumanMessage(content="hi"), answer, ToolMessage(content="document", tool_call_id="call-1")]
+    stored = copy.deepcopy(history)
     destination = model(name).bind_tools([fetch])
 
     async def ask():
@@ -454,25 +501,25 @@ def _tool_turn_sent(monkeypatch, tmp_path, name, block, transport) -> list[dict]
             await destination.ainvoke(history)
 
     asyncio.run(ask())
+    assert history == stored
     return sent[0]["messages"][1]["content"]
 
 
 @pytest.mark.parametrize("transport", ["ainvoke", "astream"])
 @pytest.mark.parametrize("name", ["claude-haiku-5-5", "kimi-k3.1"])
 @pytest.mark.parametrize("shape", _REASONING_SHAPES)
-def test_snake_case_reasoning_of_another_model_is_left_out(tmp_path, monkeypatch, shape, name, transport):
-    content = _tool_turn_sent(monkeypatch, tmp_path, name, _REASONING_SHAPES[shape], transport)
+def test_another_model_is_sent_everything_but_the_reasoning(tmp_path, monkeypatch, shape, name, transport):
+    block, _, others, metadata = _REASONING_SHAPES[shape]
 
-    assert content == [{"toolUse": {"toolUseId": "call-1", "name": "fetch_document", "input": {}}}]
+    assert _tool_turn_sent(monkeypatch, tmp_path, name, block, transport, metadata) == [*others, _TOOL_USE]
 
 
 @pytest.mark.parametrize("transport", ["ainvoke", "astream"])
 @pytest.mark.parametrize("shape", _REASONING_SHAPES)
-def test_a_model_is_sent_its_own_snake_case_reasoning(tmp_path, monkeypatch, shape, transport):
-    content = _tool_turn_sent(monkeypatch, tmp_path, "claude-sonnet-5-6", _REASONING_SHAPES[shape], transport)
+def test_a_model_is_sent_its_own_reasoning_in_every_shape(tmp_path, monkeypatch, shape, transport):
+    block, own, _, metadata = _REASONING_SHAPES[shape]
 
-    assert content[0] == {"reasoningContent": {"reasoningText": {"text": "marker", "signature": "signature-of-wrapped"}}}
-    assert "toolUse" in content[1]
+    assert _tool_turn_sent(monkeypatch, tmp_path, "claude-sonnet-5-6", block, transport, metadata) == [*own, _TOOL_USE]
 
 
 def test_a_wrapped_value_that_is_not_an_object_does_not_stop_the_switch(tmp_path, monkeypatch):
