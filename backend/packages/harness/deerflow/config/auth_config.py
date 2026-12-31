@@ -113,6 +113,13 @@ class LocalAuthConfig(BaseModel):
             "does not apply to local registration."
         ),
     )
+    allowed_email_domains: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Email domains that `python -m app.gateway.auth.create_user` accepts, compared exactly and without regard to case "
+            "(a subdomain is a different domain). Empty means the command refuses to run. No other sign-in path reads this list."
+        ),
+    )
     max_login_attempts: int = Field(
         default=5,
         ge=2,

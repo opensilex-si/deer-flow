@@ -11,6 +11,7 @@ log **the path** (not the password) for the operator to pick up.
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 from deerflow.config.paths import get_paths
@@ -38,11 +39,26 @@ def write_initial_credentials(email: str, password: str, *, label: str = "initia
         f"# DeerFlow admin {label} credentials\n# This file is generated on first boot or password reset.\n# Change the password after login via Settings -> Account,\n# then delete this file.\n#\nemail: {email}\npassword: {password}\n"
     )
 
+    _write_private(target, content)
+    return target.resolve()
+
+
+def write_user_credentials(email: str, password: str) -> Path:
+    """Write a new regular user's first password to its own 0600 file.
+
+    Each call gets a new file, so adding a second user never overwrites a
+    password that has not been handed over yet.
+    """
+    target = get_paths().base_dir / f"user_initial_credentials_{secrets.token_hex(8)}.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_private(target, f"# Give this to the user over a private channel, then delete this file.\nemail: {email}\npassword: {password}\n")
+    return target.resolve()
+
+
+def _write_private(target: Path, content: str) -> None:
     # Atomic 0600 create-or-truncate. O_TRUNC (not O_EXCL) so the
     # reset-password path can rewrite an existing file without a
     # separate unlink-then-create dance.
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(content)
-
-    return target.resolve()

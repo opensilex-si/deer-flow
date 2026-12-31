@@ -140,6 +140,14 @@ enum UserScope:
 
 命令行只输出凭据文件路径，不输出明文密码。
 
+`python -m app.gateway.auth.create_user --email <邮箱>` 用于关闭自助注册的部署。它只创建一个普通用户：
+
+- 邮箱域名必须精确匹配 `auth.local.allowed_email_domains`（不区分大小写，子域名不算）。列表为空时拒绝执行。
+- 邮箱已存在时拒绝执行，原账号不变。
+- 随机初始密码写入单独的 `0600` 文件 `.deer-flow/user_initial_credentials_<随机串>.txt`，账号带 `needs_setup=true`。
+
+域名限制只作用于这条命令。首个管理员、SSO 和改邮箱接口不读这个列表。
+
 ## HTTP 认证边界
 
 `AuthMiddleware` 是 fail-closed（默认拒绝）的全局认证门。
