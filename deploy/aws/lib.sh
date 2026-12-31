@@ -30,10 +30,18 @@ remote_command() { # script
 }
 
 run_on_host() { # instance-id script
-    local output
+    local output fifo
     output=$(mktemp)
+    # session-manager-plugin ends the session when stdin reaches EOF, and the
+    # remote command runs on without us. A FIFO open for reading and writing
+    # never reaches EOF and needs no process to hold it.
+    fifo=$(mktemp -u)
+    mkfifo -m 600 "$fifo"
+    exec 9<>"$fifo"
+    rm -f "$fifo"
     aws ssm start-session --target "$1" --document-name AWS-StartNonInteractiveCommand \
-        --parameters "$(remote_command "$2")" | tee "$output"
+        --parameters "$(remote_command "$2")" <&9 | tee "$output"
+    exec 9>&-
     if ! tr -d '\r' <"$output" | grep -qx 'DEERFLOW_RC=0'; then
         rm -f "$output"
         die "the command failed on $1"

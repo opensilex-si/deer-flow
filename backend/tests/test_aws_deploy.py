@@ -413,7 +413,7 @@ def test_remote_command_reports_the_exit_code_of_the_script(tmp_path, exit_code)
 
 # A stateful stand-in for the AWS CLI calls that the operator scripts make.
 FAKE_AWS = """
-import base64, json, os, re, subprocess, sys
+import base64, json, os, re, select, subprocess, sys
 from pathlib import Path
 
 import jmespath
@@ -627,6 +627,10 @@ elif op == "cloudwatch describe-alarm-history":
 elif op == "logs filter-log-events":
     out = "put deerflow-breaker-deny"
 elif op == "ssm start-session":
+    # session-manager-plugin ends the session when its stdin reaches EOF.
+    if select.select([0], [], [], 0)[0] and not os.read(0, 1):
+        print("Cannot perform start session: EOF", file=sys.stderr)
+        sys.exit(255)
     encoded = re.search(r"echo (\\S+) \\| base64", option("--parameters"))[1]
     script = base64.b64decode(encoded).decode()
     names = ("boot_id", "checks.sh resume", "is-active deerflow-cloudflared", "restore_marker.py", "check_ingress.py", "echo installed", "quiesce.sh", "setup.sh", "umount", "VALUE")
@@ -681,7 +685,7 @@ def deploy(tmp_path):
     }
 
     def run(*arguments, script="deploy.sh", **extra):
-        result = subprocess.run(["bash", str(scripts / script), *arguments], env={**env, "HOME": str(tmp_path), **extra}, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(["bash", str(scripts / script), *arguments], env={**env, "HOME": str(tmp_path), **extra}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         saved = json.loads(state.read_text()) if state.exists() else {"log": [], "volumes": {}}
         log, saved["log"] = saved["log"], []
         state.write_text(json.dumps(saved))
