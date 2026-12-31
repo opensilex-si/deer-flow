@@ -11,6 +11,9 @@ title:
   model_name: claude-haiku-5-5
 summarization:
   model_name: claude-haiku-5-5
+  # Below the size at which Haiku costs five times as much. Compaction rewrites
+  # the history, so Claude then drops its earlier thinking.
+  max_trigger_tokens: 100000
 token_budget:
   enabled: true
   max_tokens: 1000000

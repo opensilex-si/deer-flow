@@ -1,7 +1,7 @@
 """Two real runs per model through the Gateway, and the refused direct calls.
 
-The first run makes a tool call, the second continues the same thread. Runs
-inside the Gateway container. Costs under a dollar. It uses the HTTP API, so
+The first run makes a chain of tool calls, the second continues the same thread.
+Runs inside the Gateway container. Costs about a dollar. It uses the HTTP API, so
 that the run takes the path of a user's run.
 """
 
@@ -81,14 +81,23 @@ for model in (entry["name"] for entry in models):
     with send("/api/threads", {}) as response:
         thread = json.load(response)["thread_id"]
     nonce = "accept" + secrets.token_hex(4)
-    tools, pieces = run(thread, model, f"Run the shell command `echo {nonce}-$((6*7))` with your bash tool, then say in one sentence what it printed.")
-    # The shell computed 42, so the command ran in the sandbox.
-    ran = any(message.get("status") != "error" and f"{nonce}-42" in text(message.get("content")) for message in tools)
-    assert ran, f"{model}: no successful tool call"
+    prompt = (
+        f"Use your bash tool five times, one command per call, each after you have read the result before. First run `echo {nonce}-$((6*7))`. "
+        f"Each later command is `echo {nonce}-N`, where you work out N yourself: the number printed before, times 7, minus 3. Then say the last number in one sentence."
+    )
+    if model.startswith("claude"):
+        # Enough history that a chat whose model has no declared context window
+        # is compacted, which rewrites what Claude's thinking is bound to.
+        prompt += "\n\nIgnore this filler: " + "alpha beta " * 13000
+    tools, pieces = run(thread, model, prompt)
+    # The shell computed 42, so the commands ran in the sandbox.
+    ran = [message for message in tools if message.get("status") != "error" and f"{nonce}-" in text(message.get("content"))]
+    assert any(f"{nonce}-42" in text(message.get("content")) for message in ran), f"{model}: no successful tool call"
+    assert len(ran) >= 4, f"{model}: {len(ran)} successful tool calls, not four"
     assert pieces >= 1, f"{model}: no answer arrived"
     _, pieces = run(thread, model, "Now write the numbers from one to twenty in words.")
     assert pieces >= 2, f"{model}: the second turn did not stream an answer"
-    print(f"ok: {model} streamed two turns to the end, one with a tool call")
+    print(f"ok: {model} streamed two turns to the end, the first with {len(ran)} tool calls")
 
 runtime = boto3.client("bedrock-runtime", region_name="us-east-1")
 for entry in models:

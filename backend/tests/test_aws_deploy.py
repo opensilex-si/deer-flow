@@ -31,6 +31,7 @@ from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from deerflow.agents.lead_agent.agent import build_middlewares, make_lead_agent
+from deerflow.agents.middlewares import dynamic_context_middleware
 from deerflow.agents.thread_state import ThreadState
 from deerflow.community.aio_sandbox import network_proxy
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
@@ -268,7 +269,7 @@ def test_a_tool_added_later_keeps_the_arguments_of_its_branches(tmp_path, monkey
 CLAUDE = ["claude-sonnet-5-6", "claude-haiku-5-5"]
 
 
-def _claude_chat(monkeypatch, tmp_path, name, turns, **summarization):
+def _claude_chat(monkeypatch, tmp_path, name, turns, days=(1, 1), **summarization):
     """Every request of one chat through the real lead chain, with each model call answered as Claude does with thinking."""
     _requests_sent_to_bedrock(monkeypatch, tmp_path)
     sent: list[dict] = []
@@ -302,6 +303,7 @@ def _claude_chat(monkeypatch, tmp_path, name, turns, **summarization):
 
     async def chat():
         for turn in range(len(turns)):
+            monkeypatch.setattr(dynamic_context_middleware, "_format_current_date", lambda turn=turn: f"2026-03-0{days[turn]}, Monday")
             context = {"thread_id": "t1", "run_id": f"run-{turn}", "app_config": config}
             await agent.ainvoke({"messages": [HumanMessage(content=[{"type": "text", "text": f"question {turn}"}], id=f"question-{turn}")]}, {"configurable": {"thread_id": "t1"}}, context=context)
 
@@ -332,12 +334,18 @@ def test_a_long_claude_chat_keeps_the_content_before_each_thinking_block(tmp_pat
     assert len(first_seen) == 19
 
 
+# Compaction replaces old messages. A new day adds a date notice, which Bedrock
+# takes with the system prompt, ahead of every message.
+REWRITES = {"compaction": {"turns": [6], "max_trigger_tokens": 8000}, "new day": {"turns": [4, 1], "days": (1, 2)}}
+
+
 @pytest.mark.parametrize("name", CLAUDE)
-def test_claude_drops_a_thinking_block_whose_history_was_compacted(tmp_path, monkeypatch, name):
-    sent = _claude_chat(monkeypatch, tmp_path, name, turns=[6], max_trigger_tokens=8000)
+@pytest.mark.parametrize("rewrite", REWRITES)
+def test_claude_drops_a_thinking_block_whose_history_was_rewritten(tmp_path, monkeypatch, name, rewrite):
+    sent = _claude_chat(monkeypatch, tmp_path, name, **REWRITES[rewrite])
 
     before = [_content_before_each_thinking_block(request) for request in sent if "toolConfig" in request]
-    assert any(later[signature] != earlier[signature] for earlier, later in zip(before, before[1:]) for signature in earlier.keys() & later.keys()), "nothing was compacted"
+    assert any(later[signature] != earlier[signature] for earlier, later in zip(before, before[1:]) for signature in earlier.keys() & later.keys()), "nothing was rewritten"
     for request in sent:
         fields = request.get("additionalModelRequestFields")
         assert fields == {"thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}, "anthropic_beta": ["thinking-binding-controls-2026-08-01"]}

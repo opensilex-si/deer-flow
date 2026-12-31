@@ -8,6 +8,19 @@ GPT-6.2 Sol, GPT-6.2 Astra and Kimi K3.1, and one daily spend cutoff covers all
 five. `models.json` lists them with their prices: the site config, the IAM
 policy and the spend meter come from that file. Replace `<hostname>` below with your public hostname.
 
+## Claude thinking and compaction
+
+The two Claude models think on their own, and each thinking block is bound to
+everything sent before it. Compaction, a new day in an old chat or an edited
+message rewrites that content. `models.json` asks Claude to drop the affected
+blocks in that case
+([`drop_block`](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation)).
+Without the setting the run fails with `Invalid signature in thinking block`.
+
+The Claude entries also declare their context window. A model without one is
+compacted at 32,000 tokens. With it, `max_trigger_tokens` in
+`config.overlay.yaml` sets the point.
+
 ## Before you start
 
 - An AWS account with access to the five models on Bedrock, and a default
