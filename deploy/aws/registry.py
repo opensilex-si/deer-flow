@@ -3,6 +3,8 @@
 
 As a command, for the operator scripts:
   registry.py names                      `key profile-name source` per model
+  registry.py offered                    the model name of each, as the site knows it
+  registry.py logs <account> <function>   the log statements of a Lambda role
   registry.py arns <listing.json>        {key: profile ARN} from list-inference-profiles
   registry.py policy <account> <arns> <dir>
                                          the instance role's policy, from {key: ARN}
@@ -63,6 +65,16 @@ def instance_policy(account: str, profiles: dict[str, dict]) -> str:
     return text.replace("__ACCOUNT__", account)
 
 
+def log_statements(account: str, function: str) -> list[dict]:
+    """A Lambda writes to its own log group, and to none whose name merely starts alike."""
+    group = f"arn:aws:logs:us-east-1:{account}:log-group:/aws/lambda/{function}"
+    return [
+        # The simulator and IAM name a group with and without the trailing `:*`.
+        {"Effect": "Allow", "Action": "logs:CreateLogGroup", "Resource": [group, f"{group}:*"]},
+        {"Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": f"{group}:*"},
+    ]
+
+
 def profile_arns(listing: list[list[str]]) -> dict[str, str]:
     """{key: ARN} of the profiles named in the registry, from [[name, arn], ...]."""
     found = {}
@@ -81,6 +93,11 @@ def main() -> None:
         if command == "names":
             for model in registry()["models"]:
                 print(model["key"], model["profile_name"], model["source"])
+        elif command == "offered":
+            for model in registry()["models"]:
+                print(model["name"])
+        elif command == "logs":
+            print(",".join(json.dumps(statement) for statement in log_statements(*arguments)))
         elif command == "arns":
             print(json.dumps(profile_arns(json.loads(Path(arguments[0]).read_text(encoding="utf-8")))))
         elif command == "policy":

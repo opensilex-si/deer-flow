@@ -28,13 +28,16 @@ import spend
 
 FUNCTION = "deerflow-meter"
 PARAMETER = "/deerflow/meter-proof"
-BUDGET_DOLLARS = 0.10
+# The batch is expected to cost about 0.07 dollars. It is not sent if its bound
+# is above this.
+CEILING_DOLLARS = 0.50
 CALLS = 2
 # Above every listed cache minimum (512 for Claude, 1024 for GPT).
 PREFIX_WORDS = 1400
-# A word is taken to be at most this many tokens when the batch is costed.
-TOKENS_PER_WORD = 1.3
 MAX_TOKENS = 64
+# Tokens a provider may add around the text of a request. No provider publishes
+# a figure; the most the probe of these models showed was under 200.
+FRAMING_TOKENS = 1000
 USAGE = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens", "cache_write": "cacheWriteInputTokens"}
 
 
@@ -46,10 +49,31 @@ def aws(*arguments: str) -> str:
     return result.stdout.strip()
 
 
-def worst_cost() -> float:
-    """Dollars if every call misses the cache and fills its output."""
-    tokens = PREFIX_WORDS * TOKENS_PER_WORD
-    return sum(CALLS * (tokens * max(m["prices"]["input"], m["prices"]["cache_write"]) + MAX_TOKENS * m["prices"]["output"]) for m in spend.models()) / 1_000_000
+def requests(ids: dict) -> dict[str, dict]:
+    """The request of each model, sent CALLS times."""
+    built = {}
+    for model in spend.models():
+        prefix = f"Reference {secrets.token_hex(8)}. " + "river stone " * (PREFIX_WORDS // 2)
+        content = [{"text": prefix}]
+        if model["config"]["provider"] == "anthropic":
+            content.append({"cachePoint": {"type": "default"}})
+        content.append({"text": "Answer with one word."})
+        built[model["key"]] = {"modelId": ids[model["key"]], "messages": [{"role": "user", "content": content}], "inferenceConfig": {"maxTokens": MAX_TOKENS}}
+    return built
+
+
+def worst_cost(batch: dict[str, dict]) -> float:
+    """Dollars if every call writes its whole input to cache and fills its output.
+
+    A token of text holds at least one byte, so a request has no more input
+    tokens than the bytes of its text, plus the provider's framing.
+    """
+    cost = 0.0
+    for model in spend.models():
+        content = batch[model["key"]]["messages"][0]["content"]
+        tokens = sum(len(block.get("text", "").encode()) for block in content) + FRAMING_TOKENS
+        cost += CALLS * (tokens * max(model["prices"]["input"], model["prices"]["cache_write"]) + MAX_TOKENS * model["prices"]["output"])
+    return cost / 1_000_000
 
 
 def price(usage: dict) -> float:
@@ -61,22 +85,16 @@ def price(usage: dict) -> float:
     return cost
 
 
-def send_batch(ids: dict) -> dict:
+def send_batch(batch: dict[str, dict]) -> dict:
     usage = {}
-    for model in spend.models():
-        prefix = f"Reference {secrets.token_hex(8)}. " + "river stone " * (PREFIX_WORDS // 2)
-        content = [{"text": prefix}]
-        if model["config"]["provider"] == "anthropic":
-            content.append({"cachePoint": {"type": "default"}})
-        content.append({"text": "Answer with one word."})
-        request = {"modelId": ids[model["key"]], "messages": [{"role": "user", "content": content}], "inferenceConfig": {"maxTokens": MAX_TOKENS}}
+    for key, request in batch.items():
         total = dict.fromkeys(USAGE, 0)
         for _ in range(CALLS):
             reply = json.loads(aws("bedrock-runtime", "converse", "--cli-input-json", json.dumps(request), "--output", "json"))
             for kind, name in USAGE.items():
                 total[kind] += reply["usage"].get(name) or 0
-        usage[model["key"]] = total
-        print(f"called {model['key']}: {total}")
+        usage[key] = total
+        print(f"called {key}: {total}")
     return usage
 
 
@@ -122,13 +140,14 @@ def proof(ids: dict) -> None:
         if "usage" not in saved:
             sys.exit("a paid batch started and was not recorded to its end. Another one needs the owner's go: NEW_PROOF_BATCH=1")
     else:
-        cost = worst_cost()
-        if cost > BUDGET_DOLLARS:
-            sys.exit(f"the proof batch could cost {cost:.3f} dollars, above {BUDGET_DOLLARS}")
-        print(f"sending {CALLS * len(spend.models())} paid calls, at most {cost:.3f} dollars")
+        batch = requests(ids)
+        cost = worst_cost(batch)
+        if cost > CEILING_DOLLARS:
+            sys.exit(f"the proof batch could cost {cost:.3f} dollars, above the ceiling of {CEILING_DOLLARS:.2f}")
+        print(f"sending {CALLS * len(batch)} paid calls, expected about 0.07 dollars, bounded at {cost:.3f}")
         saved = {"identity": identity, "start": int(time.time())}
         save(saved)
-        usage = send_batch(ids)
+        usage = send_batch(batch)
         saved.update(end=int(time.time()), usage=usage)
         save(saved)
 

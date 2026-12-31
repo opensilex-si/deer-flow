@@ -35,6 +35,7 @@ def policies() -> dict[str, str]:
     return {
         "deploy": (HERE / "policies" / "deploy.json").read_text(encoding="utf-8"),
         "instance": registry.instance_policy(ACCOUNT, instance_profiles()),
+        **{f"{name}-logs": json.dumps({"Version": "2012-10-17", "Statement": registry.log_statements(ACCOUNT, f"deerflow-{name}")}) for name in ("breaker", "meter")},
     }
 
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Decide, from fresh facts, whether the alarm is armed and spend is under the cap.
 
-  evidence.py armed <dir> <cap> <action-arn>    the alarm only
+  evidence.py alarm <dir> <cap> <action-arn>    its definition, before any write
+  evidence.py armed <dir> <cap> <action-arn>    and CloudWatch's evaluation of it
   evidence.py reset <dir> <cap> <action-arn>    and the published and repriced day
 
 <dir> holds alarm.json, before.json and history.json (alarm history when the
@@ -25,19 +26,35 @@ def _time(text: str) -> float:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
+def definition(described: dict | None, cap: float, action: str) -> str:
+    wrong = alarm.differences(described or {}, cap, action)
+    return f"the alarm is not the intended one ({', '.join(wrong)})" if wrong else ""
+
+
+def _evaluated_ok(item: dict, since: float, cap: float) -> bool:
+    """CloudWatch itself turned the alarm OK, from an evaluation after `since`.
+
+    An operator's set-alarm-state carries no reason data about the new state.
+    """
+    state = json.loads(item.get("HistoryData") or "{}").get("newState", {})
+    data = state.get("stateReasonData", {})
+    return state.get("stateValue") == "OK" and "queryDate" in data and data.get("threshold") == cap and _time(data["queryDate"]) > since
+
+
 def armed(described: dict | None, before: list, history: list, cap: float, action: str) -> tuple[str, str, float]:
     """(verdict, reason, time of the re-arm)."""
-    wrong = alarm.differences(described or {}, cap, action)
+    wrong = definition(described, cap, action)
     if wrong:
-        return "stop", f"the alarm is not the intended one ({', '.join(wrong)})", 0
+        return "stop", wrong, 0
     seen = {(item["Timestamp"], item["HistorySummary"]) for item in before}
-    new = [(_time(item["Timestamp"]), item["HistorySummary"]) for item in history if (item["Timestamp"], item["HistorySummary"]) not in seen]
+    fresh = [item for item in history if (item["Timestamp"], item["HistorySummary"]) not in seen]
+    new = [(_time(item["Timestamp"]), item["HistorySummary"]) for item in fresh]
     if described["StateValue"] == "ALARM" or any(summary.endswith(" to ALARM") for _, summary in new):
         return "stop", "the alarm went to ALARM", 0
     rearmed = max((when for when, summary in new if summary.endswith(" to INSUFFICIENT_DATA")), default=None)
     if rearmed is None:
         return "wait", "the re-arm is not in the alarm history yet", 0
-    if described["StateValue"] != "OK" or not any(when > rearmed and summary.endswith(" to OK") for when, summary in new):
+    if described["StateValue"] != "OK" or not any(_evaluated_ok(item, rearmed, cap) for item in fresh):
         return "wait", "CloudWatch has not evaluated the alarm to OK since the re-arm", 0
     return "ready", "", rearmed
 
@@ -67,6 +84,10 @@ def main() -> None:
         return json.loads((path / name).read_text(encoding="utf-8"))
 
     described = (read("alarm.json") or [None])[0]
+    if mode == "alarm":
+        reason = definition(described, float(cap), action)
+        print(reason, end="")
+        sys.exit(1 if reason else 0)
     facts = described, read("before.json"), read("history.json")
     if mode == "armed":
         verdict, reason, _ = armed(*facts, float(cap), action)

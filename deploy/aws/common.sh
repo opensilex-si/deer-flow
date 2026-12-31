@@ -15,6 +15,11 @@ die() {
     exit 1
 }
 
+# For the scripts that decide about spend; datetime needs it to read AWS times.
+require_python() {
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "this script needs Python 3.11 or newer as python3"
+}
+
 # Never taken from the environment.
 ACCOUNT_CHECKED=""
 

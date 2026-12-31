@@ -24,6 +24,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ $DAILY_CAP_USD =~ ^[1-9][0-9]*$ ]] || die "DAILY_CAP_USD must be whole dollars"
 MONTHLY_BUDGET_USD=$((118 + 30 * DAILY_CAP_USD))
 
+require_python
 require_account
 account=$EXPECTED_ACCOUNT_ID
 work=$(mktemp -d)
@@ -42,10 +43,6 @@ lambda_role() { # name
             --tags Key=app,Value=deerflow >/dev/null
         sleep 15 # a new role takes a moment before Lambda can assume it
     fi
-}
-logs_statement() { # function
-    printf '{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:aws:logs:%s:%s:log-group:/aws/lambda/%s*"}' \
-        "$AWS_DEFAULT_REGION" "$account" "$1"
 }
 # The same bytes from any checkout, so that an unchanged meter keeps its proof.
 zip_files() { # archive file...
@@ -82,7 +79,7 @@ aws iam put-role-policy --role-name deerflow-breaker --policy-name deerflow-brea
   \"Version\": \"2012-10-17\",
   \"Statement\": [
     {\"Effect\": \"Allow\", \"Action\": \"iam:PutRolePolicy\", \"Resource\": \"arn:aws:iam::$account:role/deerflow-instance\"},
-    $(logs_statement deerflow-breaker)
+    $(python3 "$HERE/registry.py" logs "$account" deerflow-breaker)
   ]}"
 zip_files "$work/breaker.zip" "$HERE/breaker/handler.py"
 if ! aws lambda get-function --function-name deerflow-breaker >/dev/null 2>&1; then
@@ -106,7 +103,7 @@ aws iam put-role-policy --role-name deerflow-meter --policy-name deerflow-meter 
     {\"Effect\": \"Allow\", \"Action\": \"cloudwatch:GetMetricData\", \"Resource\": \"*\"},
     {\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\",
      \"Condition\": {\"StringEquals\": {\"cloudwatch:namespace\": \"deerflow\"}}},
-    $(logs_statement deerflow-meter)
+    $(python3 "$HERE/registry.py" logs "$account" deerflow-meter)
   ]}"
 zip_files "$work/meter.zip" "$HERE/breaker/meter.py" "$HERE/breaker/spend.py" "$HERE/models.json"
 python3 -c 'import json, sys
@@ -190,6 +187,13 @@ fi
 echo "snapshot policy ready"
 
 # ── Budget (email only, credits excluded) ────────────────────────────────────
+budget_limit() {
+    aws budgets describe-budget --account-id "$account" --budget-name deerflow --query Budget.BudgetLimit.Amount --output text
+}
+# An update resets the spend AWS has calculated, so none is made for nothing.
+budget_is_set() {
+    awk -v a="$(budget_limit)" -v b="$MONTHLY_BUDGET_USD" 'BEGIN { exit !(a + 0 == b + 0) }'
+}
 if ! aws budgets describe-budget --account-id "$account" --budget-name deerflow >/dev/null 2>&1; then
     notification() { # percent
         printf '{"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":%s,"ThresholdType":"PERCENTAGE"},"Subscribers":[{"SubscriptionType":"EMAIL","Address":"%s"}]}' "$1" "$BUDGET_EMAIL"
@@ -197,7 +201,7 @@ if ! aws budgets describe-budget --account-id "$account" --budget-name deerflow 
     aws budgets create-budget --account-id "$account" \
         --budget "{\"BudgetName\":\"deerflow\",\"BudgetType\":\"COST\",\"TimeUnit\":\"MONTHLY\",\"BudgetLimit\":{\"Amount\":\"$MONTHLY_BUDGET_USD\",\"Unit\":\"USD\"},\"CostFilters\":{\"TagKeyValue\":[\"user:app\$deerflow\"]},\"CostTypes\":{\"IncludeCredit\":false}}" \
         --notifications-with-subscribers "[$(notification 80),$(notification 100)]"
-else
+elif ! budget_is_set; then
     # Only the limit changes. Filters and credit setting stay as they are.
     aws budgets describe-budget --account-id "$account" --budget-name deerflow --query Budget --output json >"$work/budget.json"
     python3 -c 'import json, sys
@@ -208,8 +212,7 @@ budget.pop("LastUpdatedTime", None)
 print(json.dumps(budget))' "$work/budget.json" "$MONTHLY_BUDGET_USD" >"$work/new-budget.json"
     aws budgets update-budget --account-id "$account" --new-budget "file://$work/new-budget.json"
 fi
-limit=$(aws budgets describe-budget --account-id "$account" --budget-name deerflow --query Budget.BudgetLimit.Amount --output text)
-awk -v a="$limit" -v b="$MONTHLY_BUDGET_USD" 'BEGIN { exit !(a + 0 == b + 0) }' || die "the budget limit reads $limit"
+budget_is_set || die "the budget limit reads $(budget_limit)"
 echo "budget at $MONTHLY_BUDGET_USD dollars a month"
 
 # What the host writes into its config. Last, so it names only usable models.

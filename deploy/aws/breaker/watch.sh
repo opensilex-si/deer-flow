@@ -7,7 +7,16 @@ BREAKER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 alarm_history() { # file
     aws cloudwatch describe-alarm-history --alarm-name "$alarm_name" --history-item-type StateUpdate \
-        --query "AlarmHistoryItems[].{Timestamp:Timestamp,HistorySummary:HistorySummary}" --output json >"$1"
+        --query "AlarmHistoryItems[].{Timestamp:Timestamp,HistorySummary:HistorySummary,HistoryData:HistoryData}" --output json >"$1"
+}
+
+# Refuse, before any write, an alarm that bootstrap-iam.sh has not already made
+# the meter's alarm at this cap. Only that script replaces another definition,
+# after it has proved the meter.
+require_alarm() { # dir cap action-arn
+    local reason
+    aws cloudwatch describe-alarms --alarm-names "$alarm_name" --query MetricAlarms --output json >"$1/alarm.json" || return 1
+    reason=$(python3 "$BREAKER_DIR/evidence.py" alarm "$1" "$2" "$3") || { echo "$reason" >&2; return 1; }
 }
 
 # An alarm acts only on a state change. From INSUFFICIENT_DATA, CloudWatch has

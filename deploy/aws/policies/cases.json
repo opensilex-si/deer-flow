@@ -85,5 +85,17 @@
   {"policy": "instance", "action": "bedrock:InvokeModelWithResponseStream", "resource": "arn:aws:bedrock:us-west-2::foundation-model/moonshotai.kimi-k3.1", "context": {"bedrock:InferenceProfileArn": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/KIMI_ID"}, "allowed": true},
   {"policy": "instance", "action": "bedrock:InvokeModelWithResponseStream", "resource": "arn:aws:bedrock:us-west-2::foundation-model/moonshotai.kimi-k3.1", "context": {}, "allowed": false},
   {"policy": "instance", "action": "bedrock:InvokeModelWithResponseStream", "resource": "arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.moonshotai.kimi-k3.1", "context": {"bedrock:InferenceProfileArn": "arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.moonshotai.kimi-k3.1"}, "allowed": false},
-  {"policy": "instance+breaker", "action": "bedrock:InvokeModelWithResponseStream", "resource": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/KIMI_ID", "context": {}, "allowed": false}
+  {"policy": "instance+breaker", "action": "bedrock:InvokeModelWithResponseStream", "resource": "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/KIMI_ID", "context": {}, "allowed": false},
+  {"policy": "breaker-logs", "action": "logs:CreateLogGroup", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker:*", "context": {}, "allowed": true},
+  {"policy": "breaker-logs", "action": "logs:CreateLogStream", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker:log-stream:s", "context": {}, "allowed": true},
+  {"policy": "breaker-logs", "action": "logs:PutLogEvents", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker:log-stream:s", "context": {}, "allowed": true},
+  {"policy": "breaker-logs", "action": "logs:CreateLogGroup", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker-other:*", "context": {}, "allowed": false},
+  {"policy": "breaker-logs", "action": "logs:CreateLogStream", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker-other:log-stream:s", "context": {}, "allowed": false},
+  {"policy": "breaker-logs", "action": "logs:PutLogEvents", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-breaker-other:log-stream:s", "context": {}, "allowed": false},
+  {"policy": "meter-logs", "action": "logs:CreateLogGroup", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter:*", "context": {}, "allowed": true},
+  {"policy": "meter-logs", "action": "logs:CreateLogStream", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter:log-stream:s", "context": {}, "allowed": true},
+  {"policy": "meter-logs", "action": "logs:PutLogEvents", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter:log-stream:s", "context": {}, "allowed": true},
+  {"policy": "meter-logs", "action": "logs:CreateLogGroup", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter-other:*", "context": {}, "allowed": false},
+  {"policy": "meter-logs", "action": "logs:CreateLogStream", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter-other:log-stream:s", "context": {}, "allowed": false},
+  {"policy": "meter-logs", "action": "logs:PutLogEvents", "resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-meter-other:log-stream:s", "context": {}, "allowed": false}
 ]

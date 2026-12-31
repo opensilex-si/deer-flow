@@ -14,6 +14,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deploy/aws/lib.sh
 . "$HERE/lib.sh"
+# shellcheck source=deploy/aws/breaker/watch.sh
+. "$HERE/breaker/watch.sh"
 
 fail() { die "FAIL: $*"; }
 checks=/opt/deer-flow/deploy/aws/host/checks.sh
@@ -67,30 +69,38 @@ wait_for() { # label command...
 }
 
 breaker() {
-    local instance cap started count saved
+    local instance cap started count names function_arn work
+    require_python
     instance=$(stack_output "$STACK" InstanceId)
     cap=$(aws ssm get-parameter --name /deerflow/daily-cap --query Parameter.Value --output text)
-    count=$(python3 "$HERE/registry.py" names | wc -l | tr -d ' ')
-    threshold() {
-        aws cloudwatch describe-alarms --alarm-names deerflow-daily-spend --query "MetricAlarms[0].Threshold" --output text
+    names=$(python3 "$HERE/registry.py" offered)
+    count=$(wc -l <<<"$names" | tr -d ' ')
+    # Every model once, each with this outcome, from a command that succeeded.
+    all_report() { # answers|denied
+        local reported
+        reported=$(models "$instance") || return 1
+        [ "$(LC_ALL=C sort <<<"$reported")" = "$(awk -v word="$1" '{ print $0, word }' <<<"$names" | LC_ALL=C sort)" ]
     }
-    same_dollars() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a != "None" && a + 0 == b + 0) }'; }
-    all_answer() { [ "$(models "$instance" | grep -c ' answers$')" = "$count" ]; }
-    all_denied() { [ "$(models "$instance" | grep -c ' denied$')" = "$count" ]; }
+    all_answer() { all_report answers; }
+    all_denied() { all_report denied; }
     denied() { [ -n "$(deny_policies)" ]; }
 
     echo "== 5. breaker"
     local trips
     trips=$(deny_policies) || fail "cannot list the policies of the instance role"
     [ -z "$trips" ] || fail "a deny is already on the role; run breaker-reset.sh"
-    saved=$(threshold)
-    same_dollars "$saved" "$cap" || fail "the alarm threshold ($saved) is not the stored cap ($cap); run bootstrap-iam.sh"
+    function_arn=$(aws lambda get-function --function-name deerflow-breaker --query Configuration.FunctionArn --output text)
+    work=$(mktemp -d)
+    # This check overwrites the threshold, so only a finished cutover may start it.
+    require_alarm "$work" "$cap" "$function_arn" ||
+        fail "the alarm is not the meter's alarm at the stored cap of $cap dollars; run bootstrap-iam.sh"
     all_answer || fail "all $count models must answer first"
 
     started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     restore() {
-        bash "$HERE/breaker/put-alarm.sh" "$saved"
-        same_dollars "$(threshold)" "$saved" || fail "the alarm did not go back to $saved dollars"
+        bash "$HERE/breaker/put-alarm.sh" "$cap"
+        require_alarm "$work" "$cap" "$function_arn" || fail "the alarm did not go back to $cap dollars"
+        rm -rf "$work"
         bash "$HERE/breaker-reset.sh"
     }
     trap restore EXIT

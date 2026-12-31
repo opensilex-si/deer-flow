@@ -24,7 +24,8 @@
       "source": "us.anthropic.claude-haiku-5-5",
       "profile_name": "deerflow-haiku",
       "config": {"provider": "anthropic", "disable_streaming": false},
-      "prices": {"input": 0.11, "cache_write": 0.11, "cache_read": 0.11, "output": 0.55}
+      "prices": {"input": 0.11, "cache_write": 0.1375, "cache_read": 0.011, "output": 0.55},
+      "long": {"above_input_tokens": 100000, "prices": {"input": 0.55, "cache_write": 0.6875, "cache_read": 0.055, "output": 2.75}}
     },
     {
       "key": "sol",

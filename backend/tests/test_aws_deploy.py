@@ -379,7 +379,7 @@ def test_policies_allow_and_refuse_as_listed():
     assert _mismatches(check_policies.policies()) == []
 
 
-@pytest.mark.parametrize("name", ["deploy", "instance"])
+@pytest.mark.parametrize("name", ["deploy", "instance", "breaker-logs", "meter-logs"])
 def test_policy_cases_catch_a_widened_policy(name):
     documents = check_policies.policies()
     widened = json.loads(documents[name])
@@ -442,7 +442,7 @@ def test_a_profile_that_copies_another_model_gets_no_policy():
 # Dollars for a million tokens of one kind, worked out from the price list.
 SHORT_PRICES = {
     "sonnet": {"input": 2.20, "output": 11.00, "cache_read": 0.11, "cache_write": 2.75},
-    "haiku": {"input": 0.11, "output": 0.55, "cache_read": 0.11, "cache_write": 0.11},
+    "haiku": {"input": 0.11, "output": 0.55, "cache_read": 0.011, "cache_write": 0.1375},
     "sol": {"input": 2.20, "output": 11.00, "cache_read": 0.11, "cache_write": 2.75},
     "astra": {"input": 8.80, "output": 44.00, "cache_read": 0.44, "cache_write": 11.00},
     "kimi": {"input": 4.40, "output": 22.00, "cache_read": 0.22, "cache_write": 5.50},
@@ -462,15 +462,25 @@ def test_each_token_kind_of_each_model_is_priced(key, kind, dollars):
 
 
 @pytest.mark.parametrize(
-    ("key", "short", "long"),
-    [("sol", 2.20 + 11.00 + 0.11 + 2.75, 4.40 + 16.50 + 0.22 + 5.50), ("astra", 8.80 + 44.00 + 0.44 + 11.00, 17.60 + 66.00 + 0.88 + 22.00)],
+    ("key", "limit", "short", "long"),
+    [
+        ("haiku", 100_000, 0.11 + 0.55 + 0.011 + 0.1375, 0.55 + 2.75 + 0.055 + 0.6875),
+        ("sol", 272_000, 2.20 + 11.00 + 0.11 + 2.75, 4.40 + 16.50 + 0.22 + 5.50),
+        ("astra", 272_000, 8.80 + 44.00 + 0.44 + 11.00, 17.60 + 66.00 + 0.88 + 22.00),
+    ],
 )
-@pytest.mark.parametrize(("largest", "is_long"), [(272_000.0, False), (272_001.0, True)])
-def test_a_request_above_272k_input_tokens_prices_the_day_long(key, short, long, largest, is_long):
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_request_above_a_models_limit_prices_its_day_long(key, limit, short, long, over):
     used = {f"{key}_{kind}": 1_000_000.0 for kind in ("input", "output", "cache_read", "cache_write")}
     # The size of a request is its input, cache reads and cache writes together.
-    maxima = {f"{key}_input_max": [largest - 200_000, 5.0], f"{key}_cache_read_max": 150_000.0, f"{key}_cache_write_max": 50_000.0}
-    assert spend.dollars(_series(**used, **maxima)) == pytest.approx(long if is_long else short)
+    maxima = {f"{key}_input_max": [limit - 90_000.0 + over, 5.0], f"{key}_cache_read_max": 80_000.0, f"{key}_cache_write_max": 10_000.0}
+    assert spend.dollars(_series(**used, **maxima)) == pytest.approx(long if over else short)
+
+
+def test_a_haiku_request_that_is_nearly_all_cache_is_priced_long():
+    used = {"haiku_input": 1000.0, "haiku_cache_read": 99_500.0, "haiku_output": 1000.0}
+    maxima = {"haiku_input_max": 1000.0, "haiku_cache_read_max": 99_500.0}
+    assert spend.dollars(_series(**used, **maxima)) == pytest.approx((1000 * 0.55 + 99_500 * 0.055 + 1000 * 2.75) / 1e6)
 
 
 class _CloudWatch:
@@ -551,10 +561,16 @@ def _at(second: float) -> str:
     return datetime.fromtimestamp(NOON + second, UTC).isoformat()
 
 
-def _verdict(*, state="OK", threshold=30.0, history=(("INSUFFICIENT_DATA", 10), ("OK", 40)), points=((60, 4.0), (120, 4.0)), estimate=4.0, now=150):
+def _state_item(second: float, name: str, **reason) -> dict:
+    """A history item; `reason` is the data only CloudWatch's own evaluation attaches."""
+    new = {"stateValue": name, **({"stateReasonData": reason} if reason else {})}
+    return {"Timestamp": _at(second), "HistorySummary": f"Alarm updated from X to {name}", "HistoryData": json.dumps({"newState": new})}
+
+
+def _verdict(*, state="OK", threshold=30.0, history=(("INSUFFICIENT_DATA", 10), ("OK", 40)), points=((60, 4.0), (120, 4.0)), estimate=4.0, now=150, evaluated=None, judged=30.0):
     described = {**spend_alarm.alarm(threshold, "arn:fn"), "OKActions": [], "InsufficientDataActions": [], "StateValue": state}
     before = [{"Timestamp": _at(-100), "HistorySummary": "Alarm updated from OK to ALARM"}]
-    items = before + [{"Timestamp": _at(second), "HistorySummary": f"Alarm updated from X to {name}"} for name, second in history]
+    items = before + [_state_item(second, name, **({} if evaluated == "never" else {"queryDate": _at(second if evaluated is None else evaluated), "threshold": judged})) for name, second in history]
     data = [{"Timestamp": _at(second), "Maximum": value} for second, value in points]
     return evidence.reset(described, before, items, data, estimate, 30.0, "arn:fn", NOON + now)[0]
 
@@ -582,10 +598,35 @@ def _verdict(*, state="OK", threshold=30.0, history=(("INSUFFICIENT_DATA", 10), 
         ("stop", {"state": "ALARM"}),
         ("stop", {"history": (("INSUFFICIENT_DATA", 10), ("OK", 40), ("ALARM", 50), ("OK", 55))}),
         ("stop", {"threshold": 0.000001}),
+        # OK set by an operator, evaluated before the re-arm, or at another threshold.
+        ("wait", {"evaluated": "never"}),
+        ("wait", {"evaluated": 5}),
+        ("wait", {"judged": 0.000001}),
     ],
 )
 def test_the_reset_verdict(verdict, facts):
     assert _verdict(**facts) == verdict
+
+
+# The record a set-alarm-state call left in the live account, unchanged. Only
+# its old state carries the data of an evaluation.
+MANUAL_OK = {
+    "Timestamp": "2026-12-30T22:23:30.416000-08:00",
+    "HistorySummary": "Alarm updated from ALARM to OK",
+    "HistoryData": json.dumps(
+        {
+            "version": "1.0",
+            "oldState": {"stateValue": "ALARM", "stateReasonData": {"version": "1.0", "queryDate": "2026-12-31T06:22:42.507+0000", "threshold": 1e-06}},
+            "newState": {"stateValue": "OK", "stateReason": "reset by owner"},
+        }
+    ),
+}
+
+
+def test_an_ok_set_by_an_operator_does_not_arm_the_alarm():
+    described = {**spend_alarm.alarm(1e-06, "arn:fn"), "OKActions": [], "InsufficientDataActions": [], "StateValue": "OK"}
+    rearm = {"Timestamp": "2026-12-30T22:23:25-08:00", "HistorySummary": "Alarm updated from ALARM to INSUFFICIENT_DATA"}
+    assert evidence.armed(described, [], [MANUAL_OK, rearm], 1e-06, "arn:fn")[0] == "wait"
 
 
 # ── Compose override ────────────────────────────────────────────────────────
@@ -685,8 +726,9 @@ def stamp(offset=0):
     return datetime.fromtimestamp(time.time() + offset, UTC).isoformat()
 
 
-def transition(to):
-    state["history"].insert(0, {"Timestamp": stamp(), "HistorySummary": f"Alarm updated from {state['alarm']} to {to}"})
+def transition(to, **reason):
+    data = {"newState": {"stateValue": to, **reason}}
+    state["history"].insert(0, {"Timestamp": stamp(), "HistorySummary": f"Alarm updated from {state['alarm']} to {to}", "HistoryData": json.dumps(data)})
     state["alarm"] = to
 
 
@@ -879,6 +921,7 @@ elif op == "bedrock-runtime converse":
         metric = name[0].upper() + name[1:-1] + "Count"
         totals[metric] = totals.get(metric, 0) + count
     state["calls"] += 1
+    state.setdefault("requests", []).append(request)
     state["log"].append("paid-call")
     out = json.dumps({"usage": usage})
 elif op == "lambda get-function" or op == "lambda get-function-configuration":
@@ -928,7 +971,9 @@ elif op in ("iam create-policy", "iam create-policy-version"):
     state["log"].append("instance-policy")
 elif op in ("iam get-policy", "iam get-instance-profile"):
     out = "1"
-elif op in ("iam list-policy-versions", "iam put-role-policy", "iam put-role-permissions-boundary", "iam attach-role-policy",
+elif op == "iam put-role-policy":
+    state.setdefault("role_policies", {})[option("--role-name")] = json.loads(option("--policy-document"))
+elif op in ("iam list-policy-versions", "iam put-role-permissions-boundary", "iam attach-role-policy",
             "iam create-instance-profile", "iam add-role-to-instance-profile"):
     pass
 elif op in ("events put-rule", "events put-targets"):
@@ -961,8 +1006,11 @@ elif op == "cloudwatch put-metric-alarm":
 elif op == "cloudwatch set-alarm-state":
     transition(option("--state-value"))
     state["log"].append("set-alarm-state")
-    # CloudWatch evaluates the points again.
-    transition(os.environ.get("ALARM_AFTER_RESET", "OK"))
+    # CloudWatch evaluates the points again, unless someone sets the state first.
+    if os.environ.get("SET_OK_BY_HAND"):
+        transition("OK", stateReason="reset by owner")
+    else:
+        transition(os.environ.get("ALARM_AFTER_RESET", "OK"), stateReasonData={"queryDate": stamp(), "threshold": state["threshold"]})
 elif op == "cloudwatch describe-alarms" and "Threshold" in query:
     out = str(state["threshold"])
 elif op == "cloudwatch describe-alarms":
@@ -975,7 +1023,7 @@ elif op == "cloudwatch get-metric-statistics":
     age = float(os.environ.get("POINT_AGE", "0"))
     out = json.dumps([] if value == "none" else [{"Timestamp": stamp(-age), "Maximum": float(value) if value else price()}])
 elif op == "cloudwatch describe-alarm-history" and option("--history-item-type") == "StateUpdate":
-    out = json.dumps(state["history"])
+    out = json.dumps(jmespath.search(query, {"AlarmHistoryItems": state["history"]}))
 elif op == "cloudwatch describe-alarm-history":
     out = "Successfully executed action arn:aws:lambda"
 elif op == "logs filter-log-events":
@@ -1001,8 +1049,15 @@ elif op == "ssm start-session":
         out = "VALUE hostname app.example.test\\nVALUE access-team team\\nVALUE access-aud aud123\\n"
     if step.endswith("checks.sh models"):
         denies = state["denies"] and not os.environ.get("DENY_IGNORED")
-        out = "".join(f"MODEL {m['name']} {'denied' if denies else 'answers'}\\n" for m in MODELS)
+        state["probes"] = state.get("probes", 0) + 1
+        reported = MODELS
+        broken = state["probes"] >= int(os.environ.get("BROKEN_FROM", "99"))
+        if broken and os.environ["BROKEN"] == "repeats one model":
+            reported = MODELS[:1] * len(MODELS)
+        out = "".join(f"MODEL {m['name']} {'denied' if denies else 'answers'}\\n" for m in reported)
     failed = step == os.environ.get("FAIL_STEP")
+    if step.endswith("checks.sh models") and state["probes"] >= int(os.environ.get("BROKEN_FROM", "99")):
+        failed = os.environ["BROKEN"] == "command fails"
     if os.environ.get("HOST_ROOT"):
         # The script really runs, with the shell options the host uses: none.
         script = script.replace("/opt/deer-flow", os.environ["HOST_ROOT"])
@@ -1411,12 +1466,17 @@ DENY_NAME = "deerflow-breaker-deny-11111111-1111-4111-8111-111111111111"
 NEW_DENY = "deerflow-breaker-deny-22222222-2222-4222-8222-222222222222"
 
 
+def _metered_site(deploy, **state):
+    """A site whose alarm a bootstrap already moved to the meter, at 10 dollars."""
+    deploy.change(alarm_def=spend_alarm.alarm(10.0, "arn:breaker"), **state)
+
+
 @posix
 def test_reset_removes_the_deny_last(deploy):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    _metered_site(deploy, denies=[DENY_NAME], alarm="ALARM")
     result, log, _ = deploy(script="breaker-reset.sh")
     assert result.returncode == 0, result.stderr
-    assert log == ["put-alarm 10", "set-alarm-state", f"delete {DENY_NAME}"]
+    assert log == ["set-alarm-state", f"delete {DENY_NAME}"]
 
 
 @posix
@@ -1424,8 +1484,8 @@ def test_reset_removes_the_deny_last(deploy):
     "broken",
     [
         {"FAIL_OP": "ssm get-parameter"},
-        {"FAIL_OP": "cloudwatch put-metric-alarm"},
         {"FAIL_OP": "cloudwatch set-alarm-state"},
+        {"SET_OK_BY_HAND": "1"},
         {"FAIL_OP": "cloudwatch describe-alarms"},
         {"FAIL_OP": "cloudwatch describe-alarm-history"},
         {"FAIL_OP": "cloudwatch get-metric-statistics"},
@@ -1443,7 +1503,7 @@ def test_reset_removes_the_deny_last(deploy):
     ],
 )
 def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    _metered_site(deploy, denies=[DENY_NAME], alarm="ALARM")
     result, _, _ = deploy(script="breaker-reset.sh", **broken)
     assert result.returncode != 0
     assert deploy.read()["denies"] == [DENY_NAME]
@@ -1451,16 +1511,17 @@ def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
 
 @posix
 def test_a_reset_refuses_an_alarm_that_does_not_hold_the_stored_cap_and_writes_nothing(deploy):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM", threshold=0.000001)
+    _metered_site(deploy, denies=[DENY_NAME], alarm="ALARM")
+    deploy.change(alarm_def=spend_alarm.alarm(0.000001, "arn:breaker"))
     result, log, _ = deploy(script="breaker-reset.sh")
-    assert result.returncode != 0 and "not the stored cap" in result.stderr
+    assert result.returncode != 0 and "at the stored cap" in result.stderr
     assert log == [] and deploy.read()["denies"] == [DENY_NAME]
 
 
 @posix
 def test_a_reset_removes_only_the_breakers_own_policies(deploy):
     others = ["deerflow-breaker-denylist-maintenance", "deerflow-breaker-deny-old", f"{DENY_NAME}-copy"]
-    deploy.change(denies=[*others, "deerflow-breaker-deny", DENY_NAME], alarm="ALARM")
+    _metered_site(deploy, denies=[*others, "deerflow-breaker-deny", DENY_NAME], alarm="ALARM")
     result, _, _ = deploy(script="breaker-reset.sh")
     assert result.returncode == 0, result.stderr
     assert deploy.read()["denies"] == others
@@ -1469,7 +1530,7 @@ def test_a_reset_removes_only_the_breakers_own_policies(deploy):
 @posix
 @pytest.mark.parametrize("interrupted", [{}, {"INTERRUPTED_AT_DELETE": "1"}])
 def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    _metered_site(deploy, denies=[DENY_NAME], alarm="ALARM")
     result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1", **interrupted)
     assert result.returncode != 0
     assert deploy.read()["denies"] == [NEW_DENY]
@@ -1478,10 +1539,36 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
 @posix
 def test_a_late_trip_keeps_the_denies_that_are_left(deploy):
     second = DENY_NAME.replace("1", "4")
-    deploy.change(denies=[DENY_NAME, second], alarm="ALARM")
+    _metered_site(deploy, denies=[DENY_NAME, second], alarm="ALARM")
     result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1")
     assert result.returncode != 0
     assert deploy.read()["denies"] == [second, NEW_DENY]
+
+
+# The alarm a site has before its first bootstrap: the same cap, another metric.
+LEGACY = {"AlarmName": "deerflow-daily-spend", "Metrics": [{"Id": "spend"}], "Threshold": 10.0, "ComparisonOperator": "GreaterThanOrEqualToThreshold", "ActionsEnabled": True, "AlarmActions": ["arn:breaker"]}
+
+
+@posix
+@pytest.mark.parametrize(("script", "arguments"), [("breaker-reset.sh", ()), ("accept.sh", ("breaker",))])
+def test_only_bootstrap_replaces_another_alarm_definition(deploy, script, arguments):
+    deploy()
+    deploy.change(alarm_def=LEGACY, denies=[DENY_NAME] if not arguments else [])
+    result, log, _ = deploy(*arguments, script=script)
+    assert result.returncode != 0 and "bootstrap-iam.sh" in result.stderr
+    assert [entry for entry in log if not entry.startswith("host ")] == []
+    assert deploy.read()["alarm_def"] == LEGACY
+
+
+@posix
+@pytest.mark.parametrize(("script", "arguments"), [("bootstrap-iam.sh", ()), ("breaker-reset.sh", ()), ("accept.sh", ("breaker",))])
+def test_an_old_python_stops_an_owner_script_before_any_change(deploy, tmp_path, script, arguments):
+    deploy()
+    _metered_site(deploy)
+    _stub(tmp_path, "python3", f'case "$*" in *version_info*) exit 1 ;; esac\nexec "{sys.executable}" "$@"')
+    result, log, _ = deploy(*arguments, script=script, **OWNER)
+    assert result.returncode != 0 and "Python 3.11" in result.stderr
+    assert log == []
 
 
 OWNER = {"DAILY_CAP_USD": "30", "BUDGET_EMAIL": "x@example.test"}
@@ -1512,6 +1599,44 @@ def test_bootstrap_proves_the_meter_before_it_moves_the_alarm_and_widens_the_rol
     again, log, _ = _bootstrap(deploy)
     assert again.returncode == 0, again.stderr
     assert "paid-call" not in log
+    assert "update-budget" not in log  # an update resets the calculated spend
+
+
+@posix
+def test_the_lambda_roles_log_only_to_their_own_groups(deploy):
+    assert _bootstrap(deploy)[0].returncode == 0
+    attached = deploy.read()["role_policies"]
+    for name in ("breaker", "meter"):
+        role = [json.dumps(attached[f"deerflow-{name}"])]
+        for suffix, allowed in (("", True), ("-other", False)):
+            group = f"arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/deerflow-{name}{suffix}"
+            for action, resource in (("CreateLogGroup", group), ("CreateLogStream", f"{group}:log-stream:x"), ("PutLogEvents", f"{group}:log-stream:x")):
+                assert _allowed(role, {"action": f"logs:{action}", "resource": resource, "context": {}}) is allowed, (name, suffix, action)
+
+
+@posix
+def test_the_proof_states_a_cost_no_tokenizer_can_exceed(deploy):
+    result, _, _ = _bootstrap(deploy)
+    assert result.returncode == 0, result.stderr
+    stated = float(re.search(r"(?:at most|bounded at) ([\d.]+)", result.stdout)[1])
+    # Every byte of text a token, written to cache, and the whole output used.
+    every_byte = 0.0
+    for request in deploy.read()["requests"]:
+        rates = SHORT_PRICES[request["modelId"].rsplit("/", 1)[1]]
+        size = sum(len(block.get("text", "").encode()) for block in request["messages"][0]["content"])
+        every_byte += (size * rates["cache_write"] + request["inferenceConfig"]["maxTokens"] * rates["output"]) / 1e6
+    assert every_byte <= stated <= 0.50
+
+
+@posix
+def test_a_proof_batch_bounded_above_the_ceiling_is_not_sent(deploy, tmp_path):
+    prove = tmp_path / "scripts" / "breaker" / "prove.py"
+    source = prove.read_text(encoding="utf-8")
+    assert "PREFIX_WORDS = 1400" in source
+    prove.write_text(source.replace("PREFIX_WORDS = 1400", "PREFIX_WORDS = 2000"), encoding="utf-8")
+    result, log, _ = _bootstrap(deploy)
+    assert result.returncode != 0 and "above the ceiling of 0.50" in result.stderr
+    assert "paid-call" not in log and deploy.read()["threshold"] == 10.0
 
 
 @posix
@@ -1586,7 +1711,7 @@ def test_a_proof_that_does_not_hold_stops_before_the_cutover(deploy, broken):
 
 
 @posix
-@pytest.mark.parametrize("broken", [{"POINT": "3"}, {"POINT": "none"}, {"POINT_AGE": "600"}, {"ALARM_AFTER_RESET": "ALARM"}, {"PROFILE_SOURCE": "anthropic.claude-haiku-5-5"}])
+@pytest.mark.parametrize("broken", [{"POINT": "3"}, {"POINT": "none"}, {"POINT_AGE": "600"}, {"ALARM_AFTER_RESET": "ALARM"}, {"SET_OK_BY_HAND": "1"}, {"PROFILE_SOURCE": "anthropic.claude-haiku-5-5"}])
 def test_the_role_is_not_widened_without_a_publishing_meter_and_an_ok_alarm(deploy, broken):
     result, log, _ = _bootstrap(deploy, **broken)
     assert result.returncode != 0
@@ -1723,8 +1848,29 @@ def test_pre_check_fails_on_an_open_instance_or_a_bad_connector(deploy, broken):
 
 
 @posix
+def test_breaker_check_passes_when_every_model_is_denied_and_answers_again(deploy):
+    deploy()
+    _metered_site(deploy)
+    result, log, _ = deploy("breaker", script="accept.sh")
+    assert result.returncode == 0, result.stderr
+    assert log.index("put-alarm 1e-06") < log.index("put-alarm 10") < log.index("set-alarm-state")
+    assert deploy.read()["denies"] == []
+
+
+@posix
+@pytest.mark.parametrize("broken", ["command fails", "repeats one model"])
+@pytest.mark.parametrize(("probe", "message"), [(1, "must answer first"), (2, "to be denied"), (3, "to answer again")])
+def test_breaker_check_needs_every_model_from_a_probe_that_succeeded(deploy, broken, probe, message):
+    deploy()
+    _metered_site(deploy)
+    result, _, _ = deploy("breaker", script="accept.sh", BROKEN=broken, BROKEN_FROM=str(probe))
+    assert result.returncode != 0 and message in result.stderr
+
+
+@posix
 def test_breaker_check_fails_when_the_models_still_answer(deploy):
     deploy()
+    _metered_site(deploy)
     result, log, _ = deploy("breaker", script="accept.sh", DENY_IGNORED="1")
     assert result.returncode != 0
     assert "all 5 models to be denied" in result.stderr

@@ -15,7 +15,8 @@ policy and the spend meter come from that file. Replace `<hostname>` below with 
 - A Cloudflare zone with Zero Trust enabled.
 - On your computer: AWS CLI v2, the
   [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
-  `curl`, `python3` and `cloudflared`.
+  `curl`, `python3` and `cloudflared`. The owner scripts need `python3` 3.11 or
+  newer and stop before any change without it.
 - Two AWS identities. The **owner** has admin rights and runs `bootstrap-iam.sh`,
   `accept.sh breaker` and `breaker-reset.sh`. The **deploy role** runs everything
   else. Create it from `policies/deploy.json`, for example as an IAM Identity
@@ -56,8 +57,9 @@ Owner steps need the owner identity, for example CloudShell or
    ```
 
    Then activate the `app` cost allocation tag in Billing. The script makes ten
-   small paid model calls, under $0.10, to prove that the spend meter counts
-   them. Run it when nobody uses these models. See
+   small paid model calls to prove that the spend meter counts them. The expected
+   cost is about $0.07 and the ceiling is $0.50. Run it when nobody uses these
+   models. See
    "What bootstrap does about spend".
 2. **Owner, Cloudflare.** In Zero Trust, add a self-hosted Access application for
    `<hostname>` with a policy that allows your company email domain, and enable
@@ -225,7 +227,7 @@ Estimates in us-east-1, per month:
 | --- | --- |
 | Data volume (100 GB) and root volume (30 GB), gp3 | $10.40 |
 | Snapshots, depends on how much data changes | about $5 |
-| Spend meter, which runs every minute | about $12 |
+| Spend meter, which runs every minute | about $13 |
 | Alarm and SSM parameters | under $1 |
 
 A replaced volume from a rollback adds its own cost until you delete it. A
@@ -240,10 +242,11 @@ of Bedrock token metrics every minute and publishes
 `deerflow/EstimatedDailyDollars`. An alarm on that value calls a second function
 that denies every model to the instance role. It also trips when the meter stops
 publishing. The estimate lags by several minutes, so spend can pass the cap
-before the cutoff. A GPT model's whole day is priced at the long-context rate
-when its largest requests of the day could have passed 272K input tokens.
+before the cutoff. A model's whole day is priced at its long-context rate when
+its largest requests of the day could have passed the limit, which is 100K input
+tokens for Claude Haiku and 272K for the GPT models.
 
-The meter costs about $12 a month. The monthly budget alert is
+The meter costs about $13 a month. The monthly budget alert is
 `118 + 30 x DAILY_CAP_USD` dollars.
 
 Run one of cap change, `accept.sh breaker` and `breaker-reset.sh` at a time.
@@ -255,8 +258,10 @@ To remove the cutoff, the owner runs:
 bash deploy/aws/breaker-reset.sh
 ```
 
-It refuses when the alarm threshold differs from the stored cap. It re-arms the
-alarm, and removes the cutoff only when CloudWatch has evaluated it again and
+It refuses, and writes nothing, unless the alarm already watches the meter at
+the stored cap. Only `bootstrap-iam.sh` replaces another alarm definition. The
+reset re-arms the alarm, and removes the cutoff only when CloudWatch has
+evaluated it again and
 both the published estimate and an independent price of the last day are below
 the cap. Otherwise the cutoff stays. If the reset stops, run it again.
 

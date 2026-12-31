@@ -13,21 +13,19 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/common.sh"
 # shellcheck source=deploy/aws/breaker/watch.sh
 . "$HERE/breaker/watch.sh"
+require_python
 require_account
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cap=$(aws ssm get-parameter --name /deerflow/daily-cap --query Parameter.Value --output text)
-# Before any write: writing the alarm would hide a mismatch.
-threshold=$(aws cloudwatch describe-alarms --alarm-names "$alarm_name" --query "MetricAlarms[0].Threshold" --output text)
-awk -v a="$threshold" -v b="$cap" 'BEGIN { exit !(a != "None" && a + 0 == b + 0) }' ||
-    die "the alarm threshold ($threshold) is not the stored cap ($cap); run bootstrap-iam.sh with the cap you want"
 function_arn=$(aws lambda get-function --function-name deerflow-breaker --query Configuration.FunctionArn --output text)
+require_alarm "$work" "$cap" "$function_arn" ||
+    die "the alarm is not the meter's alarm at the stored cap of $cap dollars; run bootstrap-iam.sh with the cap you want"
 
 # Listed once, before the re-arm. A later trip is not in the list.
 trips=$(deny_policies)
 
-bash "$HERE/breaker/put-alarm.sh" "$cap"
 rearm_alarm "$work"
 await_alarm reset "$work" "$cap" "$function_arn" || die "the deny stays"
 
