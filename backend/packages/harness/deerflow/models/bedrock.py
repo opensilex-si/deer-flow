@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from langchain_aws import ChatBedrockConverse
-from langchain_aws.chat_models.bedrock_converse import _snake_to_camel
+from langchain_aws.chat_models.bedrock_converse import _BEDROCK_CONTENT_BLOCK_KEYS, _snake_to_camel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
@@ -25,16 +25,23 @@ def _without_reasoning(content: Any) -> Any:
         return [kept for block in content if (kept := _without_reasoning(block)) is not None]
     if not isinstance(content, dict):
         return content
-    if content.get("type") in _REASONING_TYPES:
+    # The adapter renames keys like this before it reads them.
+    names = {key: _snake_to_camel(key) for key in content}
+    block_type = next((content[key] for key, name in names.items() if name == "type"), None)
+    if block_type in _REASONING_TYPES:
         return None
     kept = {}
     for key, value in content.items():
-        # The adapter renames keys like this before it reads them.
-        name = _snake_to_camel(key)
-        if name == "reasoningContent" or (name in _BLOCK_CARRIERS and (value := _without_reasoning(value)) is None):
-            continue
-        kept[key] = value
-    return kept if kept.keys() - {"type"} else None
+        if names[key] in _BLOCK_CARRIERS:
+            value = _without_reasoning(value)
+        if names[key] != "reasoningContent" and (value is not None or content[key] is None):
+            kept[key] = value
+    # What is left of a wrapper or a native block may be only an index or an id.
+    if len(kept) < len(content) and block_type in (None, "non_standard"):
+        payload = {"value"} if block_type else _BEDROCK_CONTENT_BLOCK_KEYS
+        if payload.isdisjoint(names[key] for key in kept):
+            return None
+    return kept
 
 
 def _without_root_combinators(spec: dict) -> dict:
