@@ -508,12 +508,13 @@ elif op == "iam delete-role-policy":
     state["denies"].remove(option("--policy-name"))
     state["log"].append(f"delete {option('--policy-name')}")
     if os.environ.get("TRIPS_DURING_DELETE"):
-        state["denies"].append("deerflow-breaker-deny-new")
+        state["denies"].append("deerflow-breaker-deny-22222222-2222-4222-8222-222222222222")
         state["alarm"] = "ALARM"
     if os.environ.get("INTERRUPTED_AT_DELETE"):
         done(130)
 elif op == "cloudwatch put-metric-alarm":
-    state["threshold"] = json.loads(option("--cli-input-json"))["Threshold"]
+    definition = json.loads(option("--cli-input-json"))
+    state["threshold"], state["metrics"] = definition["Threshold"], definition["Metrics"]
     state["log"].append("put-alarm")
 elif op == "cloudwatch set-alarm-state":
     state["alarm"] = os.environ.get("ALARM_AFTER_RESET", "OK")
@@ -522,12 +523,28 @@ elif op == "cloudwatch describe-alarms" and "StateValue" in query and "Threshold
     out = state["alarm"]
 elif op == "cloudwatch describe-alarms" and "StateValue" in query:
     out = f"{state['alarm']}\\t{state['threshold']}\\tTrue\\tarn:breaker"
+elif op == "cloudwatch describe-alarms" and query == "MetricAlarms[0].Metrics":
+    out = json.dumps(state["metrics"])
 elif op == "cloudwatch describe-alarms":
     out = "s-id\\th-id"
 elif op == "cloudwatch get-metric-data":
+    # As CloudWatch answers: one result for each query that asks to be returned.
+    # An empty series is Complete, and the expression fills it with zero.
     estimate = os.environ.get("ESTIMATE", "0.5")
-    result = {"Id": "dollars", "StatusCode": os.environ.get("METRIC_STATUS", "Complete"), "Values": [] if estimate == "None" else [float(estimate)]}
-    out = "\t".join(str(item) for item in jmespath.search(query, {"MetricDataResults": [result]}))
+    empty = os.environ.get("EMPTY_SERIES", "").split(",")
+    results = []
+    for metric in json.loads(option("--metric-data-queries")):
+        name = metric["Id"]
+        if not metric.get("ReturnData", True) or name == os.environ.get("ABSENT_SERIES"):
+            continue
+        if name == "dollars":
+            status, values = os.environ.get("METRIC_STATUS", "Complete"), [] if estimate == "None" else [float(estimate)]
+        else:
+            status = "PartialData" if name == os.environ.get("PARTIAL_SERIES") else "Complete"
+            values = [] if "all" in empty or name in empty else [1000.0]
+        results.append({"Id": name, "Label": name, "Timestamps": ["2026-12-30T00:00:00+00:00"] * len(values), "Values": values, "StatusCode": status})
+    answer = {"MetricDataResults": results, "Messages": []}
+    out = "\\t".join(str(item) for item in jmespath.search(query, answer)) if query else json.dumps(answer)
 elif op == "cloudwatch get-metric-statistics":
     out = "5.0"
 elif op == "cloudwatch describe-alarm-history":
@@ -553,7 +570,7 @@ elif op == "ssm start-session":
         denies = state["denies"] and not os.environ.get("DENY_IGNORED")
         out = "".join(f"MODEL {name} {'denied' if denies else 'answers'}\\n" for name in ("sonnet", "haiku"))
         if state["threshold"] < 1:
-            state["denies"], state["alarm"] = ["deerflow-breaker-deny-trip"], "ALARM"
+            state["denies"], state["alarm"] = ["deerflow-breaker-deny-33333333-3333-4333-8333-333333333333"], "ALARM"
     failed = step == os.environ.get("FAIL_STEP")
     if os.environ.get("HOST_ROOT"):
         # The script really runs, with the shell options the host uses: none.
@@ -958,7 +975,8 @@ def test_a_new_blank_volume_and_our_filesystem_are_mounted(tmp_path, status, fil
     assert calls == expected
 
 
-DENY_NAME = "deerflow-breaker-deny-old"
+DENY_NAME = "deerflow-breaker-deny-11111111-1111-4111-8111-111111111111"
+NEW_DENY = "deerflow-breaker-deny-22222222-2222-4222-8222-222222222222"
 
 
 @posix
@@ -983,8 +1001,16 @@ def test_reset_removes_the_deny_last(deploy):
         {"ESTIMATE": "25.0"},
         {"ESTIMATE": "25.0", "NO_USAGE": "1"},
         {"ESTIMATE": "None"},
+        {"ESTIMATE": "None", "NO_USAGE": "1"},
         {"METRIC_STATUS": "PartialData"},
-        {"METRIC_STATUS": "InternalError", "ESTIMATE": "None", "NO_USAGE": "1"},
+        {"METRIC_STATUS": "InternalError", "ESTIMATE": "None", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
+        {"PARTIAL_SERIES": "haiku_output"},
+        {"PARTIAL_SERIES": "haiku_output", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
+        {"ABSENT_SERIES": "sonnet_input"},
+        {"ABSENT_SERIES": "sonnet_input", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
+        {"ABSENT_SERIES": "dollars", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
+        {"ESTIMATE": "10", "NO_USAGE": "1"},
+        {"ESTIMATE": "25.0", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
     ],
 )
 def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
@@ -997,11 +1023,34 @@ def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
 @posix
 def test_a_day_without_usage_resets_only_when_the_owner_says_so(deploy):
     deploy.change(denies=[DENY_NAME], alarm="ALARM")
-    result, _, _ = deploy(script="breaker-reset.sh", ESTIMATE="None")
+    # CloudWatch reports a day without any token data as a Complete zero dollars.
+    silent = {"EMPTY_SERIES": "all", "ESTIMATE": "0.0"}
+    result, _, _ = deploy(script="breaker-reset.sh", **silent)
     assert result.returncode != 0 and "NO_USAGE=1" in result.stderr
-    result, _, _ = deploy(script="breaker-reset.sh", ESTIMATE="None", NO_USAGE="1")
+    assert "sonnet_input" in result.stdout and "haiku_cachewriteinput" in result.stdout
+    assert deploy.read()["denies"] == [DENY_NAME]
+    result, _, _ = deploy(script="breaker-reset.sh", NO_USAGE="1", **silent)
     assert result.returncode == 0, result.stderr
     assert deploy.read()["denies"] == []
+
+
+@posix
+def test_a_reset_works_when_one_model_was_not_used(deploy):
+    deploy.change(denies=[DENY_NAME], alarm="ALARM")
+    unused = ",".join(f"haiku_{kind}" for kind in ("input", "output", "cachereadinput", "cachewriteinput"))
+    result, _, _ = deploy(script="breaker-reset.sh", EMPTY_SERIES=unused)
+    assert result.returncode == 0, result.stderr
+    assert "haiku_output" in result.stdout and "sonnet_" not in result.stdout
+    assert deploy.read()["denies"] == []
+
+
+@posix
+def test_a_reset_removes_only_the_breakers_own_policies(deploy):
+    others = ["deerflow-breaker-denylist-maintenance", "deerflow-breaker-deny-old", f"{DENY_NAME}-copy"]
+    deploy.change(denies=[*others, "deerflow-breaker-deny", DENY_NAME], alarm="ALARM")
+    result, _, _ = deploy(script="breaker-reset.sh")
+    assert result.returncode == 0, result.stderr
+    assert deploy.read()["denies"] == others
 
 
 @posix
@@ -1010,7 +1059,7 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
     deploy.change(denies=[DENY_NAME], alarm="ALARM")
     result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1", **interrupted)
     assert result.returncode != 0
-    assert deploy.read()["denies"] == ["deerflow-breaker-deny-new"]
+    assert deploy.read()["denies"] == [NEW_DENY]
 
 
 @posix
@@ -1033,7 +1082,7 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
 def test_nothing_changes_in_another_account(deploy, tmp_path, script, arguments, account):
     deploy()
     deploy(script="backup.sh")
-    deploy.change(denies=["deerflow-breaker-deny-old"])
+    deploy.change(denies=[DENY_NAME])
     result, log, volumes = deploy(*arguments, script=script, CONFIRM="deerflow", DAILY_CAP_USD="10", BUDGET_EMAIL="x@example.test", **account)
     assert result.returncode != 0
     assert "account" in result.stderr
@@ -1131,7 +1180,7 @@ def test_breaker_check_fails_when_the_models_still_answer(deploy):
     result, log, _ = deploy("breaker", script="accept.sh", DENY_IGNORED="1")
     assert result.returncode != 0
     assert "both models to be denied" in result.stderr
-    assert "delete deerflow-breaker-deny-trip" in log
+    assert "delete deerflow-breaker-deny-33333333-3333-4333-8333-333333333333" in log
 
 
 @posix

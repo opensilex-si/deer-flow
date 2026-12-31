@@ -28,11 +28,12 @@ require_account() {
 }
 
 # The names of the deny policies on the instance role, one per breaker trip.
+# Only the names the breaker makes: the old fixed one, or one with a request id.
 deny_policies() {
     local names
-    names=$(aws iam list-role-policies --role-name deerflow-instance \
-        --query "PolicyNames[?starts_with(@, 'deerflow-breaker-deny')]" --output text) || return 1
-    [ "$names" = None ] || echo "$names"
+    names=$(aws iam list-role-policies --role-name deerflow-instance --query PolicyNames --output text) || return 1
+    tr '\t' '\n' <<<"$names" |
+        { grep -E '^deerflow-breaker-deny(-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})?$' || true; }
 }
 
 # Every AWS call of these scripts passes here. A call that is not a plain read

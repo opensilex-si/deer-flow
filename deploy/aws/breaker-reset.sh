@@ -35,22 +35,13 @@ read -r state threshold enabled action <<<"$health"
 [ "$state" = OK ] && [ "$enabled" = True ] && [ "$action" = "$function_arn" ] &&
     awk -v a="$threshold" -v b="$cap" 'BEGIN { exit !(a + 0 == b + 0) }' ||
     die "the alarm is not healthy ($health); the deny stays"
-queries=$(describe Metrics json)
+# The alarm returns only the estimate. Ask for the token series as well.
+queries=$(describe Metrics json |
+    python3 -c 'import json, sys; print(json.dumps([{**q, "ReturnData": True} for q in json.load(sys.stdin)]))')
 now=$(date +%s)
-# shellcheck disable=SC2016 # JMESPath literals
-evidence=$(aws cloudwatch get-metric-data --metric-data-queries "$queries" --start-time "$((now - 86400))" \
-    --end-time "$now" --output text \
-    --query '[MetricDataResults[?Id==`dollars`]|[0].StatusCode, max(MetricDataResults[?Id==`dollars`].Values[])]')
-read -r status estimate <<<"$evidence"
-# None is a successful answer with no such result; anything else is partial.
-[ "$status" = Complete ] || [ "$status" = None ] || die "the metric data is incomplete ($status); the deny stays"
-if [ "$estimate" = None ]; then
-    [ "${NO_USAGE:-0}" = 1 ] ||
-        die "there is no metric data for the last day; the deny stays. If there were no model calls, run with NO_USAGE=1"
-else
-    awk -v e="$estimate" -v c="$cap" 'BEGIN { exit !(e ~ /^[0-9.eE+-]+$/ && e + 0 < c + 0) }' ||
-        die "the estimate for the last day is $estimate dollars, not below $cap; the deny stays"
-fi
+response=$(aws cloudwatch get-metric-data --metric-data-queries "$queries" --start-time "$((now - 86400))" \
+    --end-time "$now" --output json)
+python3 "$HERE/breaker/evidence.py" "$queries" "$response" "$cap"
 
 [ -n "$trips" ] || echo "no deny policy on the role"
 for trip in $trips; do
