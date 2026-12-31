@@ -83,11 +83,12 @@ def test_with_registration_closed_the_operator_adds_users(site):
         blocked = client.get("/api/models")
         assert (blocked.status_code, blocked.json()["detail"]["code"]) == (403, "setup_required")
 
-        def change(new_password: str, new_email: str):
+        def change(new_password: str, new_email: str | None):
             body = {"current_password": values["password"], "new_password": new_password, "new_email": new_email}
             return client.post("/api/v1/auth/change-password", json=body, headers={"X-CSRF-Token": client.cookies["csrf_token"]})
 
         assert change(values["password"], values["email"]).status_code == 400
+        assert change("An0ther!Pass99", None).status_code == 400
         moved = change("An0ther!Pass99", "colleague@example.com")
         assert (moved.status_code, moved.json()["detail"]["code"]) == (400, "email_domain_not_allowed")
         assert client.get("/api/v1/auth/me").json()["needs_setup"] is True

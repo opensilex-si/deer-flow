@@ -573,6 +573,10 @@ async def change_password(request: Request, response: Response, body: ChangePass
     if not await verify_password_async(body.current_password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Current password is incorrect").model_dump())
 
+    # Setup ends in one step. A change that left it pending could be followed by
+    # another that restores the temporary password.
+    if user.needs_setup and body.new_email is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Send new_email to finish account setup").model_dump())
     if user.needs_setup and body.new_password == body.current_password:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=AuthErrorResponse(code=AuthErrorCode.INVALID_CREDENTIALS, message="Choose a password different from the temporary one").model_dump())
 

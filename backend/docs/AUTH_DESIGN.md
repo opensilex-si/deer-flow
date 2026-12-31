@@ -127,7 +127,7 @@ enum UserScope:
 - `token_version += 1`，使旧 JWT 立即失效。
 - 重新签发 cookie。
 - 如果 `needs_setup=true` 且传了 `new_email`，则更新邮箱并清除 `needs_setup`。
-- 如果 `needs_setup=true`，新密码与当前（临时）密码相同时返回 `400`。
+- 如果 `needs_setup=true`，必须传 `new_email`，且新密码不能与当前（临时）密码相同，否则返回 `400`。
 - `auth.local.allowed_email_domains` 非空时，改成列表外域名的邮箱返回 `400` `email_domain_not_allowed`。保留原邮箱总是允许。
 - `new_email` 已被其他账号使用时返回 `400` `email_already_exists`，不做任何修改；请求进行期间被并发注册的邮箱同样如此。
 
