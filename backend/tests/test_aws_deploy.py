@@ -26,7 +26,7 @@ import pytest
 import yaml
 from botocore.client import BaseClient
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -430,6 +430,55 @@ def test_reasoning_with_no_recorded_model_goes_to_claude_only(tmp_path, monkeypa
 
     assert _signatures(sent[0]) == (["signature-of-no-record"] if kept else [])
     assert history[1].content[0] == thinking
+
+
+_MARKED = {"reasoning_text": {"text": "marker", "signature": "signature-of-wrapped"}}
+_REASONING_SHAPES = {"wrapped": {"type": "non_standard", "value": {"reasoning_content": _MARKED}}, "bare": {"reasoning_content": _MARKED}}
+
+
+def _tool_turn_sent(monkeypatch, tmp_path, name, block, transport) -> list[dict]:
+    """The assistant content sent to `name` for a tool turn that Sonnet wrote as `block`."""
+    sent, model = _reasoning_models(monkeypatch, tmp_path)
+    fetch = StructuredTool.from_function(lambda: "document", name="fetch_document", description="Fetch a document.")
+    author = model("claude-sonnet-5-6").base_model_id
+    call = {"name": "fetch_document", "args": {}, "id": "call-1"}
+    answer = AIMessage(content=[block], tool_calls=[call], response_metadata={"model_name": author})
+    history = [HumanMessage(content="hi"), answer, ToolMessage(content="document", tool_call_id="call-1")]
+    destination = model(name).bind_tools([fetch])
+
+    async def ask():
+        if transport == "astream":
+            async for _ in destination.astream(history):
+                pass
+        else:
+            await destination.ainvoke(history)
+
+    asyncio.run(ask())
+    return sent[0]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("transport", ["ainvoke", "astream"])
+@pytest.mark.parametrize("name", ["claude-haiku-5-5", "kimi-k3.1"])
+@pytest.mark.parametrize("shape", _REASONING_SHAPES)
+def test_snake_case_reasoning_of_another_model_is_left_out(tmp_path, monkeypatch, shape, name, transport):
+    content = _tool_turn_sent(monkeypatch, tmp_path, name, _REASONING_SHAPES[shape], transport)
+
+    assert content == [{"toolUse": {"toolUseId": "call-1", "name": "fetch_document", "input": {}}}]
+
+
+@pytest.mark.parametrize("transport", ["ainvoke", "astream"])
+@pytest.mark.parametrize("shape", _REASONING_SHAPES)
+def test_a_model_is_sent_its_own_snake_case_reasoning(tmp_path, monkeypatch, shape, transport):
+    content = _tool_turn_sent(monkeypatch, tmp_path, "claude-sonnet-5-6", _REASONING_SHAPES[shape], transport)
+
+    assert content[0] == {"reasoningContent": {"reasoningText": {"text": "marker", "signature": "signature-of-wrapped"}}}
+    assert "toolUse" in content[1]
+
+
+def test_a_wrapped_value_that_is_not_an_object_does_not_stop_the_switch(tmp_path, monkeypatch):
+    content = _tool_turn_sent(monkeypatch, tmp_path, "kimi-k3.1", {"type": "non_standard", "value": "note"}, "ainvoke")
+
+    assert [next(iter(block)) for block in content] == ["toolUse"]
 
 
 def _stub(directory: Path, name: str, body: str) -> None:

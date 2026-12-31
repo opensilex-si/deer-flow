@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from langchain_aws import ChatBedrockConverse
+from langchain_aws.chat_models.bedrock_converse import _snake_to_camel_keys
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
@@ -15,9 +16,11 @@ _REASONING_TYPES = ("thinking", "redacted_thinking", "reasoning_content", "reaso
 def _is_reasoning(block: Any) -> bool:
     if not isinstance(block, dict):
         return False
+    # The adapter renames keys like this before it reads them.
+    block = _snake_to_camel_keys(block)
     if block.get("type") == "non_standard":
-        block = block.get("value", {})
-    return block.get("type") in _REASONING_TYPES or "reasoningContent" in block
+        block = block.get("value")
+    return isinstance(block, dict) and (block.get("type") in _REASONING_TYPES or "reasoningContent" in block)
 
 
 def _without_root_combinators(spec: dict) -> dict:
