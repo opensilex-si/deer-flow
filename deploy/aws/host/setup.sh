@@ -2,7 +2,7 @@
 # Prepare the host and start DeerFlow from the checkout this file is in. Run as
 # root. Safe to run twice.
 #
-#   ALLOWED_EMAIL_DOMAIN=<domain> setup.sh <data-volume-id> [initialize]
+#   ALLOWED_EMAIL_DOMAIN=<domain> [KNOWLEDGE_REPO=<owner/name>] setup.sh <data-volume-id> [initialize]
 set -euo pipefail
 
 VOLUME_ID=${1:?usage: setup.sh <data-volume-id>}
@@ -46,6 +46,9 @@ fi
 systemctl enable --now docker
 command -v aws >/dev/null || snap install aws-cli --classic
 
+# Before the config names the mount and before the stack can start a sandbox.
+python3 "$REPO/deploy/aws/host/knowledge_mount.py" /var/lib/deerflow-knowledge
+
 # ── Config ───────────────────────────────────────────────────────────────────
 parameter() {
     aws ssm get-parameter --name "/deerflow/$1" --query Parameter.Value --output text
@@ -56,6 +59,7 @@ python3 "$REPO/deploy/aws/render_config.py" \
     --overlay "$REPO/deploy/aws/config.overlay.yaml" \
     --out /data/config/config.yaml \
     --set "ALLOWED_EMAIL_DOMAIN=${ALLOWED_EMAIL_DOMAIN:-}" \
+    --set "KNOWLEDGE_REPO=${KNOWLEDGE_REPO:-}" \
     --model-arns "$model_arns"
 printf 'DEER_FLOW_ENV=production\nGATEWAY_ENABLE_DOCS=false\n' >/data/config/deerflow.env
 

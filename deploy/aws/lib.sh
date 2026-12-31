@@ -18,6 +18,8 @@ require_ref() {
     : "${REPO_URL:?set REPO_URL, the git address the host clones}"
     [[ ${REF:-} =~ ^[0-9a-f]{40}$ ]] || die "set REF to the full commit id to deploy"
     python3 "$AWS_DIR/email_domain.py" "${ALLOWED_EMAIL_DOMAIN:-}" || exit 1
+    # Optional. It becomes part of the host command, so only owner/name passes.
+    [[ ${KNOWLEDGE_REPO:-} =~ ^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?$ ]] || die "set KNOWLEDGE_REPO as owner/name, or leave it empty"
 }
 
 # The command line that runs a script as root on the host. Session Manager does
@@ -262,7 +264,7 @@ command -v git >/dev/null || { apt-get update -qq && apt-get install -y -qq git;
 [ -d /opt/deer-flow/.git ] || git clone -q $(printf '%q' "$REPO_URL") /opt/deer-flow
 git -C /opt/deer-flow fetch -q origin
 git -C /opt/deer-flow checkout -q --detach $REF
-ALLOWED_EMAIL_DOMAIN=$ALLOWED_EMAIL_DOMAIN bash /opt/deer-flow/deploy/aws/host/setup.sh $2 $initialize"
+ALLOWED_EMAIL_DOMAIN=$ALLOWED_EMAIL_DOMAIN KNOWLEDGE_REPO=${KNOWLEDGE_REPO:-} bash /opt/deer-flow/deploy/aws/host/setup.sh $2 $initialize"
     # The volume now holds a filesystem, so it is never formatted again.
     [ -z "$initialize" ] || aws ec2 create-tags --resources "$2" --tags Key=deerflow-blank,Value=0
 }

@@ -38,6 +38,7 @@ REPO_URL=https://github.com/<owner>/<fork>.git   # the host clones this
 REF=<full 40-character commit id>
 INSTANCE_TYPE=t4g.xlarge                          # arm64, at creation, see "Instance size"
 ALLOWED_EMAIL_DOMAIN=<domain>                    # accounts may use only this email domain
+KNOWLEDGE_REPO=<owner>/<name>                    # optional, see "Company documents"
 ```
 
 Owner steps read `EXPECTED_ACCOUNT_ID` too. In CloudShell, set it on the command
@@ -197,6 +198,28 @@ keep a file while it exists on the server.
 
 At first sign-in the user must choose a new password. Until then the account can
 do nothing else. A user can change their email only to an allowed domain.
+
+## Company documents
+
+Chats search and cite documents that sandboxes see read-only at `/mnt/knowledge`.
+The host folder is `/var/lib/deerflow-knowledge`: one directory per release, and
+a `live` link that names the current one. Setup points a missing or dangling
+`live` at an empty release and never changes a valid one. A separate exporter,
+not part of this repository, builds releases and ships them to the host. The
+`company-knowledge` skill tells the model how to search and cite them. Set
+`KNOWLEDGE_REPO` in `site.env` to the GitHub repository that holds the
+documents, then update the site. Without it, citations have no link to a copy.
+
+- **Refresh:** run the exporter's `refresh` command. No deploy or restart is
+  needed. A new sandbox reads the new release, and a running one keeps its
+  release until it is recreated.
+- **Undo:** ship an earlier release with the exporter's `release` command, or
+  take all documents off with its `remove` command. To remove the feature,
+  revert the change that added it and update the site. The folder stays on the
+  root disk.
+- **Old releases stay** on the host until the exporter's `purge` command.
+- **Web tools stay on.** The prompt and the skill tell the model not to put
+  internal content into a search query or a URL. That is advice, not a block.
 
 ## Update
 

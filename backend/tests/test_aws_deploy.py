@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -29,6 +30,8 @@ from langchain_core.tools import StructuredTool
 from deerflow.agents.lead_agent.agent import make_lead_agent
 from deerflow.community.aio_sandbox import network_proxy
 from deerflow.config.app_config import AppConfig, reset_app_config
+from deerflow.config.prompt_overlay import PromptOverlay
+from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.models import create_chat_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -106,13 +109,14 @@ def test_setup_checks_the_email_domain_before_it_touches_the_volume(tmp_path, do
     assert accepted or "ALLOWED_EMAIL_DOMAIN" in result.stderr
 
 
-def test_setup_gives_the_email_domain_to_the_renderer(tmp_path):
+def test_setup_gives_the_deploy_settings_to_the_renderer(tmp_path):
     _stub(tmp_path, "python3", 'printf "%s\\n" "$@"')
     script = (AWS / "host" / "setup.sh").read_text(encoding="utf-8")
     command = re.search(r'^python3 "\$REPO/deploy/aws/render_config\.py"(?:.*\\\n)*.*$', script, re.MULTILINE)[0]
-    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "REPO": str(tmp_path), "model_arns": "{}", "ALLOWED_EMAIL_DOMAIN": "corp.example"}
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "REPO": str(tmp_path), "model_arns": "{}", "ALLOWED_EMAIL_DOMAIN": "corp.example", "KNOWLEDGE_REPO": "acme/knowledge"}
     result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + command], env=env, capture_output=True, text=True, timeout=60)
     assert "--set\nALLOWED_EMAIL_DOMAIN=corp.example\n" in result.stdout, result.stderr
+    assert "--set\nKNOWLEDGE_REPO=acme/knowledge\n" in result.stdout, result.stderr
 
 
 def test_every_bedrock_model_constructs_offline_with_shared_admission(tmp_path, monkeypatch):
@@ -2352,3 +2356,158 @@ def test_publish_check(tmp_path, commits, strings, passes):
     result = subprocess.run(["bash", str(AWS / "check-publish.sh"), "base", "HEAD"], cwd=repo, env={**os.environ, "PRIVATE_STRINGS": str(listed)}, capture_output=True, text=True, timeout=60)
     assert (result.returncode == 0) is passes, result.stdout + result.stderr
     assert "secret.example" not in (result.stdout + result.stderr).lower()
+
+
+# ── Company knowledge ───────────────────────────────────────────────────────
+
+KNOWLEDGE_DIR = "/var/lib/deerflow-knowledge"
+
+
+def test_the_sandbox_reads_the_knowledge_release_and_cannot_write_it():
+    mounts = yaml.safe_load(_rendered())["sandbox"]["mounts"]
+    assert mounts == [{"host_path": f"{KNOWLEDGE_DIR}/live", "container_path": "/mnt/knowledge", "read_only": True}]
+
+
+def test_the_web_query_rule_is_in_the_prompt_of_every_agent_with_web_tools():
+    config = yaml.safe_load(_rendered())
+    lead = PromptOverlay.model_validate(config["lead_prompt_overlay"]).append
+    subagents = SubagentsAppConfig.model_validate(config["subagents"])
+    assert "/mnt/knowledge" in lead and "web search query or a URL" in lead
+    # The general-purpose subagent inherits the web tools and not the lead prompt.
+    assert subagents.agents["general-purpose"].prompt_overlay.append == lead
+
+
+def _tree(root: Path) -> dict[str, tuple]:
+    """Every entry under root: its kind, what it holds and, for files and directories, its mode."""
+    entries = {}
+    for path in sorted([root, *root.rglob("*")]):
+        name = str(path.relative_to(root))
+        if path.is_symlink():
+            entries[name] = ("link", os.readlink(path))
+        elif path.is_dir():
+            entries[name] = ("dir", stat.S_IMODE(path.stat().st_mode))
+        else:
+            entries[name] = ("file", stat.S_IMODE(path.stat().st_mode), path.read_bytes())
+    return entries
+
+
+def _mount_step(root: Path):
+    # A strict umask, because the sandbox user must still read what root creates.
+    command = ["bash", "-c", 'umask 077; exec "$@"', "_", sys.executable, str(AWS / "host" / "knowledge_mount.py"), str(root)]
+    return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+
+# The same layout as `releases/empty` of the exporter's host script.
+EMPTY_RELEASE = {
+    "releases": ("dir", 0o755),
+    "releases/empty": ("dir", 0o755),
+    "releases/empty/RELEASE": ("file", 0o644, b"empty\n"),
+    "releases/empty/content": ("dir", 0o755),
+    "releases/empty/content/INDEX.md": ("file", 0o644, b"# Company knowledge\n\nNo documents are installed.\n"),
+}
+
+
+def _installed_release(root: Path, name: str) -> None:
+    (root / "releases" / name / "content").mkdir(parents=True)
+    (root / "releases" / name / "content" / "INDEX.md").write_text("installed\n", encoding="utf-8")
+
+
+@posix
+def test_a_new_host_gets_the_empty_release(tmp_path):
+    root = tmp_path / "knowledge"
+    result = _mount_step(root)
+    assert result.returncode == 0, result.stderr
+    assert "warning" not in result.stderr
+    tree = _tree(root)
+    assert tree["."] == ("dir", 0o755)
+    assert tree["live"] == ("link", "releases/empty")
+    assert {name: entry for name, entry in tree.items() if name.startswith("releases")} == EMPTY_RELEASE
+
+
+@posix
+def test_a_dangling_live_link_points_at_the_empty_release_and_warns(tmp_path):
+    root = tmp_path / "knowledge"
+    root.mkdir()
+    (root / "live").symlink_to("releases/" + "a" * 40)
+    result = _mount_step(root)
+    assert result.returncode == 0, result.stderr
+    assert "warning" in result.stderr
+    assert os.readlink(root / "live") == "releases/empty"
+    assert (root / "live" / "content" / "INDEX.md").is_file()
+
+
+@posix
+def test_an_installed_release_is_never_touched(tmp_path):
+    root = tmp_path / "knowledge"
+    _installed_release(root, "a" * 40)
+    (root / "live").symlink_to("releases/" + "a" * 40)
+    before = _tree(root)
+    result = _mount_step(root)
+    assert result.returncode == 0, result.stderr
+    assert {name: entry for name, entry in _tree(root).items() if name not in (".", "lock")} == {name: entry for name, entry in before.items() if name != "."}
+
+
+@posix
+def test_the_mount_step_changes_nothing_the_second_time(tmp_path):
+    root = tmp_path / "knowledge"
+    assert _mount_step(root).returncode == 0
+    before = _tree(root), os.lstat(root / "live").st_ino
+    result = _mount_step(root)
+    assert result.returncode == 0, result.stderr
+    assert (_tree(root), os.lstat(root / "live").st_ino) == before
+
+
+def _live_is_a_directory(root):
+    (root / "live" / "content").mkdir(parents=True)
+
+
+def _release_without_content(root):
+    (root / "releases" / "broken").mkdir(parents=True)
+    (root / "live").symlink_to("releases/broken")
+
+
+@posix
+@pytest.mark.parametrize("damage", [_live_is_a_directory, _release_without_content])
+def test_the_mount_step_refuses_what_it_cannot_serve(tmp_path, damage):
+    root = tmp_path / "knowledge"
+    root.mkdir()
+    damage(root)
+    result = _mount_step(root)
+    assert result.returncode != 0
+    assert "live" in result.stderr
+
+
+def test_setup_prepares_the_mount_source_before_a_config_or_a_sandbox_can_use_it():
+    script = (AWS / "host" / "setup.sh").read_text(encoding="utf-8")
+    step = script.index(f'\npython3 "$REPO/deploy/aws/host/knowledge_mount.py" {KNOWLEDGE_DIR}\n')
+    assert step < script.index("deploy/aws/render_config.py") < script.index('bash "$REPO/deploy/aws/host/compose.sh"')
+
+
+def test_the_sandbox_learns_the_knowledge_repository_from_the_deploy_setting():
+    base = (REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    overlay = (AWS / "config.overlay.yaml").read_text(encoding="utf-8")
+    values = {"ALLOWED_EMAIL_DOMAIN": "corp.example"}
+    named = render_config.render(base, overlay, {**values, "KNOWLEDGE_REPO": "acme/knowledge"}, ARNS)
+    assert yaml.safe_load(named)["sandbox"]["environment"] == {"KNOWLEDGE_REPO": "acme/knowledge"}
+    assert yaml.safe_load(_rendered())["sandbox"]["environment"] == {"KNOWLEDGE_REPO": ""}
+
+
+@posix
+@pytest.mark.parametrize("repository", ["", "acme/knowledge"])
+def test_deploy_gives_the_host_the_knowledge_repository(deploy, tmp_path, repository):
+    host = tmp_path / "checkout"
+    (host / "deploy" / "aws" / "host").mkdir(parents=True)
+    (host / "deploy" / "aws" / "host" / "setup.sh").write_text(f'printf %s "$KNOWLEDGE_REPO" >"{host}/repository"\n', encoding="utf-8")
+    _stub(tmp_path, "git", "true")
+    result, _, _ = deploy(HOST_ROOT=str(host), KNOWLEDGE_REPO=repository)
+    assert result.returncode == 0, result.stderr
+    assert (host / "repository").read_text(encoding="utf-8") == repository
+
+
+@posix
+@pytest.mark.parametrize("repository", ["knowledge", "acme/knowledge; true", "https://github.com/acme/knowledge", "acme/know ledge"])
+def test_a_bad_knowledge_repository_stops_the_deploy_before_it_changes_anything(deploy, repository):
+    result, log, volumes = deploy(KNOWLEDGE_REPO=repository)
+    assert result.returncode != 0
+    assert "KNOWLEDGE_REPO" in result.stderr
+    assert (log, volumes) == ([], {})

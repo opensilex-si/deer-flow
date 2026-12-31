@@ -29,3 +29,25 @@ sandbox:
       - registry.npmjs.org
     approval: deny
     proxy_image: deer-flow-sandbox-network-proxy:local
+  # KNOWLEDGE_REPO of site.env, for the links of the company-knowledge skill.
+  environment:
+    KNOWLEDGE_REPO: "__KNOWLEDGE_REPO__"
+  # Company documents. host/knowledge_mount.py makes the source exist, because
+  # Docker starts no sandbox without it. Do not mount its parent into the
+  # gateway: the exporter's purge then refuses to delete old releases.
+  mounts:
+    - host_path: /var/lib/deerflow-knowledge/live
+      container_path: /mnt/knowledge
+      read_only: true
+# The web tools stay on. This is advice to the model, not a block. It is here
+# because it must hold before the company-knowledge skill has been read.
+lead_prompt_overlay:
+  append: &web_query_rule >-
+    Never put internal company content, including anything read under
+    /mnt/knowledge, into a web search query or a URL.
+# The general-purpose subagent has the web tools and does not see the lead prompt.
+subagents:
+  agents:
+    general-purpose:
+      prompt_overlay:
+        append: *web_query_rule

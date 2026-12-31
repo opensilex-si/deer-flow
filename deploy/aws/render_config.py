@@ -22,6 +22,8 @@ def render(base_text: str, overlay_text: str, values: dict[str, str], model_arns
     # email to any domain.
     if "__ALLOWED_EMAIL_DOMAIN__" in overlay_text:
         email_domain.check(values.get("ALLOWED_EMAIL_DOMAIN", ""))
+    # A site without a knowledge repository gets no links to it.
+    values = {"KNOWLEDGE_REPO": "", **values}
     for name, value in values.items():
         overlay_text = overlay_text.replace(f"__{name}__", value)
     missing = sorted(set(re.findall(r"__([A-Z0-9_]+)__", re.sub(r"(?m)^\s*#.*$", "", overlay_text))))
