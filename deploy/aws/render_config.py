@@ -12,18 +12,16 @@ import re
 import sys
 from pathlib import Path
 
+import email_domain
 import registry
 import yaml
-
-# lib.sh checks the same shape before a deploy changes anything.
-DOMAIN = r"([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}"
 
 
 def render(base_text: str, overlay_text: str, values: dict[str, str], model_arns: dict[str, str]) -> str:
     # An empty value would render an empty list, which lets an account change its
     # email to any domain.
-    if "__ALLOWED_EMAIL_DOMAIN__" in overlay_text and not re.fullmatch(DOMAIN, values.get("ALLOWED_EMAIL_DOMAIN", "")):
-        raise ValueError("ALLOWED_EMAIL_DOMAIN must be one domain name")
+    if "__ALLOWED_EMAIL_DOMAIN__" in overlay_text:
+        email_domain.check(values.get("ALLOWED_EMAIL_DOMAIN", ""))
     for name, value in values.items():
         overlay_text = overlay_text.replace(f"__{name}__", value)
     missing = sorted(set(re.findall(r"__([A-Z0-9_]+)__", re.sub(r"(?m)^\s*#.*$", "", overlay_text))))

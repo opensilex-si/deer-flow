@@ -17,9 +17,7 @@ require_session_plugin() {
 require_ref() {
     : "${REPO_URL:?set REPO_URL, the git address the host clones}"
     [[ ${REF:-} =~ ^[0-9a-f]{40}$ ]] || die "set REF to the full commit id to deploy"
-    # render_config.py checks the same shape on the host.
-    [[ ${ALLOWED_EMAIL_DOMAIN:-} =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] ||
-        die "set ALLOWED_EMAIL_DOMAIN to the one email domain whose users may have accounts"
+    python3 "$AWS_DIR/email_domain.py" "${ALLOWED_EMAIL_DOMAIN:-}" || exit 1
 }
 
 # The command line that runs a script as root on the host. Session Manager does

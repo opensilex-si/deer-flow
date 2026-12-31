@@ -67,7 +67,14 @@ def test_render_refuses_a_missing_profile():
         _rendered({key: arn for key, arn in ARNS.items() if key != "kimi"})
 
 
+posix = pytest.mark.skipif(os.name == "nt", reason="host scripts are bash")
+
 BAD_DOMAINS = [None, "", " ", "corp", "a@corp.example", "[corp.example]", "corp.example other.example", "corp.example\n- other.example"]
+# A DNS name has at most 253 characters in its written form (RFC 1035).
+LONGEST_DOMAIN = ".".join(["a" * 63] * 3 + ["a" * 61])
+# Every label is legal; only the whole name is one character too long.
+TOO_LONG_DOMAIN = LONGEST_DOMAIN + "a"
+BAD_DOMAINS.append(TOO_LONG_DOMAIN)
 
 
 @pytest.mark.parametrize("domain", BAD_DOMAINS)
@@ -76,6 +83,27 @@ def test_render_refuses_a_missing_or_malformed_email_domain(domain):
     overlay = (AWS / "config.overlay.yaml").read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="ALLOWED_EMAIL_DOMAIN"):
         render_config.render("{}", overlay, values, ARNS)
+
+
+def test_render_accepts_the_longest_email_domain():
+    overlay = (AWS / "config.overlay.yaml").read_text(encoding="utf-8")
+    assert LONGEST_DOMAIN in render_config.render("{}", overlay, {"ALLOWED_EMAIL_DOMAIN": LONGEST_DOMAIN}, ARNS)
+
+
+@posix
+@pytest.mark.parametrize(("domain", "accepted"), [(domain, False) for domain in BAD_DOMAINS] + [("corp.example", True), (LONGEST_DOMAIN, True)])
+def test_setup_checks_the_email_domain_before_it_touches_the_volume(tmp_path, domain, accepted):
+    scripts = tmp_path / "deploy" / "aws"
+    shutil.copytree(AWS, scripts, ignore=shutil.ignore_patterns("site.env", "__pycache__"))
+    reached = tmp_path / "volume"
+    (scripts / "host" / "prepare-volume.sh").write_text(f'touch "{reached}"\nexit 17\n', encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if key != "ALLOWED_EMAIL_DOMAIN"}
+    if domain is not None:
+        env["ALLOWED_EMAIL_DOMAIN"] = domain
+    result = subprocess.run(["bash", str(scripts / "host" / "setup.sh"), "vol-fixture"], env=env, capture_output=True, text=True, timeout=60)
+    assert reached.exists() == accepted, result.stderr
+    assert (result.returncode == 17) == accepted
+    assert accepted or "ALLOWED_EMAIL_DOMAIN" in result.stderr
 
 
 def test_setup_gives_the_email_domain_to_the_renderer(tmp_path):
@@ -226,8 +254,6 @@ def test_a_tool_added_later_keeps_the_arguments_of_its_branches(tmp_path, monkey
 
 
 # ── Start guard and connector config ────────────────────────────────────────
-
-posix = pytest.mark.skipif(os.name == "nt", reason="host scripts are bash")
 
 
 def _stub(directory: Path, name: str, body: str) -> None:
@@ -1222,7 +1248,7 @@ def test_deploy_gives_the_host_the_email_domain(deploy, tmp_path):
 
 @posix
 @pytest.mark.parametrize("command", [("deploy.sh",), ("deploy.sh", "rollback", "snap-9"), ("restore.sh", "snap-1")])
-@pytest.mark.parametrize("domain", ["", "corp", "a@corp.example"])
+@pytest.mark.parametrize("domain", ["", "corp", "a@corp.example", TOO_LONG_DOMAIN])
 def test_a_bad_email_domain_stops_the_deploy_before_it_changes_anything(deploy, command, domain):
     deploy()
     deploy(script="backup.sh")

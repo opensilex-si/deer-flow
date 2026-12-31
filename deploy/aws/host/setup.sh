@@ -10,6 +10,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
 export DEBIAN_FRONTEND=noninteractive
 
+# First, so that a bad value changes nothing on the host.
+python3 "$REPO/deploy/aws/email_domain.py" "${ALLOWED_EMAIL_DOMAIN:-}"
+
 bash "$REPO/deploy/aws/host/prepare-volume.sh" "$VOLUME_ID" "${2:-}"
 mkdir -p /data/deer-flow /data/docker /data/config
 touch /data/config/.deerflow-data
