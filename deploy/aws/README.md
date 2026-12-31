@@ -3,11 +3,14 @@
 One EC2 host runs the production Compose stack. Cloudflare Access protects the
 public hostname, and a Cloudflare Tunnel connects it to the host. The security
 group has no inbound rules. Models run on Amazon Bedrock through application
-inference profiles. Replace `<hostname>` below with your public hostname.
+inference profiles. The site offers Claude Sonnet 5.6, Claude Haiku 5.5,
+GPT-6.2 Sol, GPT-6.2 Astra and Kimi K3.1, and one daily spend cutoff covers all
+five. `models.json` lists them with their prices: the site config, the IAM
+policy and the spend meter come from that file. Replace `<hostname>` below with your public hostname.
 
 ## Before you start
 
-- An AWS account with access to the two Claude models on Bedrock, and a default
+- An AWS account with access to the five models on Bedrock, and a default
   VPC (or set `VPC_ID` and `SUBNET_ID`).
 - A Cloudflare zone with Zero Trust enabled.
 - On your computer: AWS CLI v2, the
@@ -52,7 +55,10 @@ Owner steps need the owner identity, for example CloudShell or
      bash deploy/aws/bootstrap-iam.sh
    ```
 
-   Then activate the `app` cost allocation tag in Billing.
+   Then activate the `app` cost allocation tag in Billing. The script makes ten
+   small paid model calls, under $0.10, to prove that the spend meter counts
+   them. Run it when nobody uses these models. See
+   "What bootstrap does about spend".
 2. **Owner, Cloudflare.** In Zero Trust, add a self-hosted Access application for
    `<hostname>` with a policy that allows your company email domain, and enable
    One-time PIN. Note the application's audience (AUD) tag and your team name.
@@ -105,7 +111,7 @@ Owner steps need the owner identity, for example CloudShell or
    bash deploy/aws/accept.sh reboot
    ```
 
-7. **Owner: test the spend cutoff.** This denies both models for a few minutes.
+7. **Owner: test the spend cutoff.** This denies every model for a few minutes.
 
    ```bash
    bash deploy/aws/accept.sh breaker
@@ -153,6 +159,28 @@ bash deploy/aws/deploy.sh connector     # reopen
 bash deploy/aws/accept.sh public
 ```
 
+## Change the models of a running site
+
+The new site config reads `/deerflow/model-arns`, which `bootstrap-iam.sh`
+writes. Run the owner step first, then update.
+
+| Step | Who | Action |
+| --- | --- | --- |
+| 1 | owner | Record the deployed commit: `git -C /opt/deer-flow rev-parse HEAD` on the host. Check that the new commit adds no database migration |
+| 2 | owner | Close the connector or make sure nobody chats. Run `bootstrap-iam.sh` with the current `DAILY_CAP_USD` |
+| 3 | deploy role | Set `REF` and run `bash deploy/aws/deploy.sh` |
+| 4 | owner | `bash deploy/aws/accept.sh host`, then `bash deploy/aws/accept.sh breaker` |
+| 5 | deploy role | `bash deploy/aws/deploy.sh connector`, then `accept.sh public` and a chat with each new model in the browser |
+| 6 | owner | Run `bootstrap-iam.sh` with the new `DAILY_CAP_USD` if the cap changes |
+
+To undo the application, set `REF` to the recorded commit, then run `deploy.sh`,
+`accept.sh host` and `deploy.sh connector`. Do not use `deploy.sh rollback` for
+this, because it discards what users wrote. The five-model meter and alarm stay
+for good, so a role that may still call the models is still metered and cut off.
+After the alarm has moved to the meter, never run `bootstrap-iam.sh` or
+`breaker-reset.sh` from the previous commit: both restore an alarm that leaves
+models out of the cap.
+
 ## Rollback
 
 Set `REF` in `site.env` to the previous commit and name the snapshot that the update printed.
@@ -197,6 +225,7 @@ Estimates in us-east-1, per month:
 | --- | --- |
 | Data volume (100 GB) and root volume (30 GB), gp3 | $10.40 |
 | Snapshots, depends on how much data changes | about $5 |
+| Spend meter, which runs every minute | about $12 |
 | Alarm and SSM parameters | under $1 |
 
 A replaced volume from a rollback adds its own cost until you delete it. A
@@ -206,9 +235,19 @@ running `c7g.2xlarge` host costs about $232 a month before model calls, see
 ## Spend limits and breaker reset
 
 The config limits each Gateway process to a request and token rate, and caps the
-tokens of one run. A CloudWatch alarm on the estimated daily model cost calls a
-Lambda function that denies the two models to the instance role. The estimate
-lags by several minutes, so spend can pass the cap before the cutoff.
+tokens of one run. A Lambda function, `deerflow-meter`, prices the last 24 hours
+of Bedrock token metrics every minute and publishes
+`deerflow/EstimatedDailyDollars`. An alarm on that value calls a second function
+that denies every model to the instance role. It also trips when the meter stops
+publishing. The estimate lags by several minutes, so spend can pass the cap
+before the cutoff. A GPT model's whole day is priced at the long-context rate
+when its largest requests of the day could have passed 272K input tokens.
+
+The meter costs about $12 a month. The monthly budget alert is
+`118 + 30 x DAILY_CAP_USD` dollars.
+
+Run one of cap change, `accept.sh breaker` and `breaker-reset.sh` at a time.
+Nothing locks this.
 
 To remove the cutoff, the owner runs:
 
@@ -216,22 +255,28 @@ To remove the cutoff, the owner runs:
 bash deploy/aws/breaker-reset.sh
 ```
 
-It re-arms the alarm, and removes the cutoff only when the alarm is healthy and
-the metric data for the last day is complete and below the cap. While the cost of
-the day is above the cap, the cutoff stays. To change the cap, run
-`bootstrap-iam.sh` with a new `DAILY_CAP_USD`.
+It refuses when the alarm threshold differs from the stored cap. It re-arms the
+alarm, and removes the cutoff only when CloudWatch has evaluated it again and
+both the published estimate and an independent price of the last day are below
+the cap. Otherwise the cutoff stays. If the reset stops, run it again.
 
-Missing metric data keeps the cutoff. After a whole day with the cutoff on, or
-with no model calls, there is no data. Confirm in the CloudWatch console that the
-`AWS/Bedrock` metrics show no calls in the last 24 hours, then run:
-
-```bash
-NO_USAGE=1 bash deploy/aws/breaker-reset.sh
-```
+To change the cap, run `bootstrap-iam.sh` with a new `DAILY_CAP_USD`. If a cap
+change or `accept.sh breaker` stopped half way, run `bootstrap-iam.sh` with the
+cap you want, then `breaker-reset.sh`.
 
 Each trip adds its own policy, `deerflow-breaker-deny-<request id>`, to the role
 `deerflow-instance`. The reset removes only the trips it listed. If the alarm
 trips again during a reset, the new policy stays and the command fails.
+
+### What bootstrap does about spend
+
+`bootstrap-iam.sh` moves the alarm and widens the instance role only after the
+meter has been shown to count. For a new meter build or profile set, it sends ten
+paid calls and requires the meter's sums and dollars to match the usage that the
+responses report. Then it requires a scheduled publication to match an
+independent price. A rerun reads the recorded batch and pays nothing. If other
+calls ran in the same minute, or a call showed no cache use, the script stops and
+keeps the old alarm. `NEW_PROOF_BATCH=1` pays for another batch.
 
 ## Instance size
 

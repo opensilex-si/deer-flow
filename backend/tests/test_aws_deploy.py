@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,14 @@ from deerflow.models import create_chat_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AWS = REPO_ROOT / "deploy" / "aws"
+# The deploy scripts import their neighbours by name.
+sys.path[:0] = [str(AWS), str(AWS / "breaker")]
+
+import alarm as spend_alarm  # noqa: E402
+import evidence  # noqa: E402
+import meter  # noqa: E402
+import registry  # noqa: E402
+import spend  # noqa: E402
 
 
 def _load(name: str):
@@ -41,19 +50,23 @@ def _load(name: str):
 
 
 render_config = _load("render_config")
-ARNS = {name: f"arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/{name.lower()}" for name in ("SONNET_PROFILE_ARN", "HAIKU_PROFILE_ARN")}
+MODELS = registry.registry()["models"]
+KEYS = [model["key"] for model in MODELS]
+NAMES = [model["name"] for model in MODELS]
+APP = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile"
+ARNS = {key: f"{APP}/{key}" for key in KEYS}
 
 
-def _rendered(values=ARNS) -> str:
-    return render_config.render((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"), (AWS / "config.overlay.yaml").read_text(encoding="utf-8"), values)
+def _rendered(arns=ARNS) -> str:
+    return render_config.render((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"), (AWS / "config.overlay.yaml").read_text(encoding="utf-8"), {}, arns)
 
 
-def test_render_refuses_a_missing_value():
-    with pytest.raises(ValueError, match="HAIKU_PROFILE_ARN"):
-        _rendered({"SONNET_PROFILE_ARN": ARNS["SONNET_PROFILE_ARN"]})
+def test_render_refuses_a_missing_profile():
+    with pytest.raises(ValueError, match="no profile ARN for: kimi"):
+        _rendered({key: arn for key, arn in ARNS.items() if key != "kimi"})
 
 
-def test_both_bedrock_models_construct_offline_with_shared_admission(tmp_path, monkeypatch):
+def test_every_bedrock_model_constructs_offline_with_shared_admission(tmp_path, monkeypatch):
     calls: list[str] = []
 
     def record(client, operation, params):
@@ -68,21 +81,52 @@ def test_both_bedrock_models_construct_offline_with_shared_admission(tmp_path, m
     path.write_text(_rendered(), encoding="utf-8")
     config = AppConfig.from_file(str(path))
 
-    models = [create_chat_model(name, app_config=config, attach_tracing=False) for name in ("claude-sonnet-5-6", "claude-haiku-5-5")]
+    assert [model.name for model in config.models] == ["claude-sonnet-5-6", "claude-haiku-5-5", "gpt-6.2-sol", "gpt-6.2-astra", "kimi-k3.1"]
+    models = [create_chat_model(model.name, app_config=config, attach_tracing=False) for model in config.models]
 
     assert calls == []
     assert [model.model_id for model in models] == list(ARNS.values())
-    assert [model.max_tokens for model in models] == [8192, 8192]
+    assert [model.max_tokens for model in models] == [8192] * 5
     # SDK retries would skip the request limit, so admission turns them off.
-    assert [model.client.meta.config.retries["total_max_attempts"] for model in models] == [1, 1]
-    assert models[0].rate_limiter is models[1].rate_limiter
+    assert [model.client.meta.config.retries["total_max_attempts"] for model in models] == [1] * 5
+    assert len({id(model.rate_limiter) for model in models}) == 1
     assert config.token_budget.enabled and config.token_budget.max_tokens == 1_000_000
-    # The library does not know Haiku 5.5 and would turn its streaming off.
-    assert [model.disable_streaming for model in models] == [False, False]
+    # The library would turn streaming off for models it does not list.
+    assert [model.disable_streaming for model in models] == [False] * 5
     assert config.sandbox.network.mode == "allowlist"
     # Each sandbox may use 2 CPUs and 2 GB, on hosts with 4 or 8 vCPU.
     assert config.sandbox.replicas == 2
     assert "@sha256:" in config.sandbox.image
+
+
+@pytest.mark.parametrize(
+    ("name", "fields"),
+    [
+        ("gpt-6.2-sol", {"reasoning": {"effort": "medium"}}),
+        ("gpt-6.2-astra", {"reasoning": {"effort": "medium"}}),
+        ("kimi-k3.1", {"reasoning_effort": "medium"}),
+    ],
+)
+@pytest.mark.parametrize("requested_effort", [None, "high"])
+def test_a_new_model_streams_and_sends_its_fixed_reasoning_effort(tmp_path, monkeypatch, name, fields, requested_effort):
+    _requests_sent_to_bedrock(monkeypatch, tmp_path)
+    sent = []
+
+    def record(client, operation, params):
+        sent.append((operation, params))
+        raise RuntimeError("recorded")
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", record)
+    extra = {"reasoning_effort": requested_effort} if requested_effort else {}
+    model = create_chat_model(name, app_config=AppConfig.from_file(os.environ["DEER_FLOW_CONFIG_PATH"]), attach_tracing=False, **extra)
+
+    with pytest.raises(Exception, match="recorded"):
+        list(model.stream("hi"))
+
+    ((operation, request),) = sent
+    assert operation == "ConverseStream"
+    assert request["inferenceConfig"]["maxTokens"] == 8192
+    assert request["additionalModelRequestFields"] == fields
 
 
 def _requests_sent_to_bedrock(monkeypatch, tmp_path):
@@ -367,17 +411,181 @@ def test_each_trip_denies_model_calls_under_its_own_policy_name(monkeypatch):
     assert all(name.startswith("deerflow-breaker-deny-") for name in names)
 
 
-def test_alarm_prices_every_token_kind_of_both_profiles():
-    alarm = _load("breaker/alarm").alarm(10, {"sonnet": "s-id", "haiku": "h-id"}, "arn:fn")
-    metrics = {item["Id"]: item["MetricStat"]["Metric"] for item in alarm["Metrics"] if "MetricStat" in item}
-    expression = alarm["Metrics"][-1]["Expression"]
+def _uncovered(config_models: list[dict], policy: str, queries: list[dict]) -> list[str]:
+    """Models the site offers that the role may not call or the meter does not count."""
+    allowed = json.loads(policy)["Statement"][0]["Resource"]
+    counted = {}
+    for query in queries:
+        stat = query["MetricStat"]
+        if stat["Stat"] == "Sum":
+            counted.setdefault(stat["Metric"]["Dimensions"][0]["Value"], set()).add(stat["Metric"]["MetricName"])
+    return [model["name"] for model in config_models if model["model"] not in allowed or len(counted.get(model["model"].rsplit("/", 1)[-1], ())) != 4]
 
-    assert len(metrics) == 8
-    assert {metric["Dimensions"][0]["Value"] for metric in metrics.values()} == {"s-id", "h-id"}
-    assert all(f"FILL({query_id},0)*" in expression for query_id in metrics)
-    # A CloudWatch alarm takes at most 10 metrics in its expression.
-    assert len(alarm["Metrics"]) <= 10
-    assert alarm["Threshold"] == 10 and alarm["AlarmActions"] == ["arn:fn"]
+
+def test_every_offered_model_is_permitted_and_metered():
+    offered = yaml.safe_load(_rendered())["models"]
+    profiles = {model["key"]: {"arn": ARNS[model["key"]], "models": [f"arn:aws:bedrock:us-east-1::foundation-model/{registry.base_model(model['source'])}"]} for model in MODELS}
+    policy = registry.instance_policy("111122223333", profiles)
+    queries = spend.queries(ARNS)
+
+    assert len(offered) == 5 and _uncovered(offered, policy, queries) == []
+    sixth = {"name": "sixth", "model": f"{APP}/sixth"}
+    assert _uncovered([*offered, sixth], policy, queries) == ["sixth"]
+
+
+def test_a_profile_that_copies_another_model_gets_no_policy():
+    profiles = {model["key"]: {"arn": ARNS[model["key"]], "models": ["arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-5-5"]} for model in MODELS}
+    with pytest.raises(ValueError, match="does not copy"):
+        registry.instance_policy("111122223333", profiles)
+
+
+# Dollars for a million tokens of one kind, worked out from the price list.
+SHORT_PRICES = {
+    "sonnet": {"input": 2.20, "output": 11.00, "cache_read": 0.11, "cache_write": 2.75},
+    "haiku": {"input": 0.11, "output": 0.55, "cache_read": 0.11, "cache_write": 0.11},
+    "sol": {"input": 2.20, "output": 11.00, "cache_read": 0.11, "cache_write": 2.75},
+    "astra": {"input": 8.80, "output": 44.00, "cache_read": 0.44, "cache_write": 11.00},
+    "kimi": {"input": 4.40, "output": 22.00, "cache_read": 0.22, "cache_write": 5.50},
+}
+
+
+def _series(**tokens) -> dict[str, list[float]]:
+    values = {query["Id"]: [] for query in spend.queries(ARNS)}
+    for name, value in tokens.items():
+        values[name] = value if isinstance(value, list) else [value]
+    return values
+
+
+@pytest.mark.parametrize(("key", "kind", "dollars"), [(key, kind, price) for key, prices in SHORT_PRICES.items() for kind, price in prices.items()])
+def test_each_token_kind_of_each_model_is_priced(key, kind, dollars):
+    assert spend.dollars(_series(**{f"{key}_{kind}": [400_000.0, 600_000.0]})) == pytest.approx(dollars)
+
+
+@pytest.mark.parametrize(
+    ("key", "short", "long"),
+    [("sol", 2.20 + 11.00 + 0.11 + 2.75, 4.40 + 16.50 + 0.22 + 5.50), ("astra", 8.80 + 44.00 + 0.44 + 11.00, 17.60 + 66.00 + 0.88 + 22.00)],
+)
+@pytest.mark.parametrize(("largest", "is_long"), [(272_000.0, False), (272_001.0, True)])
+def test_a_request_above_272k_input_tokens_prices_the_day_long(key, short, long, largest, is_long):
+    used = {f"{key}_{kind}": 1_000_000.0 for kind in ("input", "output", "cache_read", "cache_write")}
+    # The size of a request is its input, cache reads and cache writes together.
+    maxima = {f"{key}_input_max": [largest - 200_000, 5.0], f"{key}_cache_read_max": 150_000.0, f"{key}_cache_write_max": 50_000.0}
+    assert spend.dollars(_series(**used, **maxima)) == pytest.approx(long if is_long else short)
+
+
+class _CloudWatch:
+    """get_metric_data in pages, with 1000 input tokens for Sonnet."""
+
+    def __init__(self, status="Complete", drop=None, empty=False):
+        self.status, self.drop, self.empty, self.published, self.requests = status, drop, empty, [], []
+
+    def get_metric_data(self, **request):
+        self.requests.append(request)
+        second = "NextToken" in request
+        results = []
+        for query in request["MetricDataQueries"]:
+            if query["Id"] == self.drop:
+                continue
+            values = [500.0] if query["Id"] == "sonnet_input" and not self.empty else []
+            status = self.status if second or query["Id"] != "sonnet_input" else "PartialData"
+            results.append({"Id": query["Id"], "Values": values, "StatusCode": status})
+        return {"MetricDataResults": results, **({} if second else {"NextToken": "more"})}
+
+    def put_metric_data(self, **kwargs):
+        self.published.append(kwargs)
+
+
+NOON = 1_798_000_000  # 40 seconds after a whole minute
+
+
+def _meter(cloudwatch, monkeypatch, event=None):
+    monkeypatch.setenv("MODEL_IDS", json.dumps(ARNS))
+    return meter.handler(event or {}, None, cloudwatch=cloudwatch, now=NOON)
+
+
+def test_the_meter_publishes_the_last_day_of_whole_minutes(monkeypatch):
+    cloudwatch = _CloudWatch()
+    _meter(cloudwatch, monkeypatch)
+
+    end = NOON - 40
+    assert [(r["StartTime"].timestamp(), r["EndTime"].timestamp()) for r in cloudwatch.requests] == [(end - 86400, end)] * 2
+    ((published,),) = [call["MetricData"] for call in cloudwatch.published]
+    assert cloudwatch.published[0]["Namespace"] == "deerflow" and published["MetricName"] == "EstimatedDailyDollars"
+    # Both pages count, and the point carries the end of its window.
+    assert published["Value"] == pytest.approx(1000 * 2.20 / 1e6)
+    assert published["Timestamp"].timestamp() == end
+
+
+def test_the_meter_publishes_zero_for_a_day_without_use(monkeypatch):
+    cloudwatch = _CloudWatch(empty=True)
+    assert _meter(cloudwatch, monkeypatch) == {"dollars": 0.0}
+    assert cloudwatch.published[0]["MetricData"][0]["Value"] == 0.0
+
+
+@pytest.mark.parametrize("broken", [{"status": "InternalError"}, {"status": "PartialData"}, {"status": "Forbidden"}, {"drop": "kimi_output"}, {"drop": "astra_input_max"}])
+def test_the_meter_publishes_nothing_when_a_series_is_not_complete(monkeypatch, broken):
+    cloudwatch = _CloudWatch(**broken)
+    with pytest.raises(spend.Incomplete):
+        _meter(cloudwatch, monkeypatch)
+    assert cloudwatch.published == []
+
+
+def test_a_dry_run_of_the_meter_publishes_nothing(monkeypatch):
+    cloudwatch = _CloudWatch()
+    answer = _meter(cloudwatch, monkeypatch, {"dry_run": {"start": 60, "end": 120}})
+    assert answer["totals"]["sonnet"]["input"] == 1000 and answer["dollars"] == pytest.approx(0.0022)
+    assert cloudwatch.published == []
+
+
+def test_the_alarm_trips_at_the_cap_and_when_the_meter_is_silent():
+    definition = spend_alarm.alarm(30, "arn:fn")
+    assert definition["ComparisonOperator"] == "GreaterThanOrEqualToThreshold" and definition["TreatMissingData"] == "breaching"
+    assert definition["Threshold"] == 30 and definition["AlarmActions"] == ["arn:fn"]
+    described = {**definition, "OKActions": [], "InsufficientDataActions": [], "StateValue": "OK"}
+    assert spend_alarm.differences(described, 30.0, "arn:fn") == []
+    assert spend_alarm.differences({**described, "Threshold": 0.000001}, 30, "arn:fn") == ["Threshold"]
+    assert spend_alarm.differences({**described, "ActionsEnabled": False, "Dimensions": [{}]}, 30, "arn:fn") == ["ActionsEnabled", "Dimensions"]
+
+
+def _at(second: float) -> str:
+    return datetime.fromtimestamp(NOON + second, UTC).isoformat()
+
+
+def _verdict(*, state="OK", threshold=30.0, history=(("INSUFFICIENT_DATA", 10), ("OK", 40)), points=((60, 4.0), (120, 4.0)), estimate=4.0, now=150):
+    described = {**spend_alarm.alarm(threshold, "arn:fn"), "OKActions": [], "InsufficientDataActions": [], "StateValue": state}
+    before = [{"Timestamp": _at(-100), "HistorySummary": "Alarm updated from OK to ALARM"}]
+    items = before + [{"Timestamp": _at(second), "HistorySummary": f"Alarm updated from X to {name}"} for name, second in history]
+    data = [{"Timestamp": _at(second), "Maximum": value} for second, value in points]
+    return evidence.reset(described, before, items, data, estimate, 30.0, "arn:fn", NOON + now)[0]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "facts"),
+    [
+        ("ready", {}),
+        # Equality at the cap is over it.
+        ("stop", {"points": ((60, 4.0), (120, 30.0))}),
+        ("stop", {"estimate": 30.0}),
+        # An old low point says nothing when a later one is high.
+        ("stop", {"points": ((60, 4.0), (120, 31.0))}),
+        ("stop", {"points": ((60, 31.0), (120, 4.0))}),
+        # The meter went quiet after one low point.
+        ("wait", {"points": ((60, 4.0),), "now": 181}),
+        # A point from before the re-arm does not count.
+        ("wait", {"points": ((5, 4.0),), "now": 60}),
+        ("wait", {"points": ()}),
+        ("wait", {"estimate": None}),
+        ("wait", {"history": ()}),
+        ("wait", {"history": (("INSUFFICIENT_DATA", 10),), "state": "INSUFFICIENT_DATA"}),
+        ("wait", {"history": (("OK", 5), ("INSUFFICIENT_DATA", 10))}),
+        # A late new trip.
+        ("stop", {"state": "ALARM"}),
+        ("stop", {"history": (("INSUFFICIENT_DATA", 10), ("OK", 40), ("ALARM", 50), ("OK", 55))}),
+        ("stop", {"threshold": 0.000001}),
+    ],
+)
+def test_the_reset_verdict(verdict, facts):
+    assert _verdict(**facts) == verdict
 
 
 # ── Compose override ────────────────────────────────────────────────────────
@@ -437,14 +645,22 @@ def test_remote_command_reports_the_exit_code_of_the_script(tmp_path, exit_code)
 
 # A stateful stand-in for the AWS CLI calls that the operator scripts make.
 FAKE_AWS = """
-import base64, json, os, re, select, subprocess, sys
+import base64, hashlib, json, os, re, select, subprocess, sys, time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import jmespath
 
 path = Path(os.environ["FAKE_STATE"])
 state = json.loads(path.read_text()) if path.exists() else {"stacks": [], "volumes": {}, "log": []}
-for key, value in (("snapshots", {}), ("owner", "deerflow"), ("denies", []), ("policy", None), ("update_failed", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1)):
+APP = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile"
+SCRIPTS = path.parent / "scripts"
+MODELS = json.loads((SCRIPTS / "models.json").read_text())["models"]
+for key, value in (("snapshots", {}), ("owner", "deerflow"), ("denies", []), ("policy", None), ("update_failed", False), ("alarm", "OK"), ("threshold", 10.0), ("boot", 1),
+                   ("alarm_def", None), ("history", []), ("params", {"daily-cap": "10", "sonnet-profile-arn": "x", "haiku-profile-arn": "x"}), ("usage", {}), ("calls", 0),
+                   ("lambdas", {"deerflow-breaker": {}}), ("roles", ["deerflow-instance", "deerflow-breaker", "AWSDataLifecycleManagerDefaultRole"]), ("instance_policy", "two models"),
+                   ("profiles", {m["profile_name"]: f"{APP}/{m['key']}" for m in MODELS}),
+                   ("budget", {"BudgetName": "deerflow", "BudgetLimit": {"Amount": "418", "Unit": "USD"}, "CostFilters": {"TagKeyValue": ["user:app$deerflow"]}, "CalculatedSpend": {}, "LastUpdatedTime": 1})):
     state.setdefault(key, value)
 args = sys.argv[1:]
 op = " ".join(args[:2])
@@ -459,6 +675,43 @@ def done(code=0):
     if out:
         print(out)
     sys.exit(code)
+
+
+def document(value):
+    return json.loads(Path(value.removeprefix("file://")).read_text()) if value.startswith("file://") else json.loads(value)
+
+
+def stamp(offset=0):
+    return datetime.fromtimestamp(time.time() + offset, UTC).isoformat()
+
+
+def transition(to):
+    state["history"].insert(0, {"Timestamp": stamp(), "HistorySummary": f"Alarm updated from {state['alarm']} to {to}"})
+    state["alarm"] = to
+
+
+def metric_data(queries):
+    # Token sums of the paid calls, plus ESTIMATE dollars of Sonnet input.
+    results = []
+    for wanted in queries:
+        metric = wanted["MetricStat"]["Metric"]
+        key = metric["Dimensions"][0]["Value"]
+        used = state["usage"].get(key, {})
+        value = used.get(metric["MetricName"], 0)
+        if wanted["Id"] == "sonnet_input":
+            value += float(os.environ.get("ESTIMATE", "0.5")) / 2.2 * 1e6 + float(os.environ.get("OTHER_TRAFFIC", "0"))
+        if wanted["MetricStat"]["Stat"] == "Maximum":
+            value = min(value, 3000)
+        results.append({"Id": wanted["Id"], "Values": [value] if value else [], "StatusCode": os.environ.get("METRIC_STATUS", "Complete")})
+    return {"MetricDataResults": results, "Messages": []}
+
+
+def price():
+    sys.path.insert(0, str(SCRIPTS / "breaker"))
+    import spend
+
+    wanted = spend.queries({model["key"]: model["key"] for model in MODELS})
+    return spend.dollars({item["Id"]: item["Values"] for item in metric_data(wanted)["MetricDataResults"]})
 
 
 out, query = "", option("--query")
@@ -593,14 +846,101 @@ elif op == "ec2 describe-snapshots":
         out = os.environ.get("SNAPSHOT_OF", state["snapshots"].get(option("--snapshot-ids"), "vol-none")) + "\\tcompleted"
     else:
         out = "completed"
-elif op == "ssm get-parameter" and "/deerflow/daily-cap" in args:
-    out = "10"
-elif op == "ssm get-parameter" and option("--name").endswith("-profile-arn"):
-    out = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/x"
+elif op == "ssm get-parameter" and option("--name").removeprefix("/deerflow/") in state["params"]:
+    out = state["params"][option("--name").removeprefix("/deerflow/")]
 elif op == "ssm get-parameters":
-    out = "None"
-elif op == "lambda get-function":
-    out = "arn:breaker"
+    out = state["params"].get(option("--names").removeprefix("/deerflow/"), "None")
+elif op == "ssm put-parameter":
+    name = option("--name").removeprefix("/deerflow/")
+    state["params"][name] = option("--value")
+    state["log"].append(f"put {name}")
+elif op == "bedrock list-inference-profiles":
+    out = json.dumps([[name, arn] for name, arn in state["profiles"].items()])
+elif op == "bedrock create-inference-profile":
+    name = option("--inference-profile-name")
+    (made,) = [m for m in MODELS if m["profile_name"] == name]
+    out = state["profiles"][name] = f"{APP}/{made['key']}"
+    state["log"].append(f"create-profile {name}")
+elif op == "bedrock get-inference-profile":
+    key = option("--inference-profile-identifier").rsplit("/", 1)[1]
+    (model,) = [m for m in MODELS if key in (m["key"], m["profile_name"])]
+    base = os.environ.get("PROFILE_SOURCE", model["source"].removeprefix("us."))
+    out = json.dumps([f"arn:aws:bedrock:{region}::foundation-model/{base}" for region in ("us-east-1", "us-west-2")])
+elif op == "bedrock-runtime converse":
+    request = json.loads(option("--cli-input-json"))
+    prefix = request["messages"][0]["content"][0]["text"]
+    cached = prefix in state.setdefault("cached", [])
+    state["cached"].append(prefix)
+    usage = {"inputTokens": 20, "outputTokens": 5, "cacheReadInputTokens": 1800 if cached else 0, "cacheWriteInputTokens": 0 if cached else 1800}
+    if os.environ.get("NO_CACHE"):
+        usage["cacheReadInputTokens"] = 0
+    totals = state["usage"].setdefault(request["modelId"].rsplit("/", 1)[1], {})
+    for name, count in usage.items():
+        metric = name[0].upper() + name[1:-1] + "Count"
+        totals[metric] = totals.get(metric, 0) + count
+    state["calls"] += 1
+    state["log"].append("paid-call")
+    out = json.dumps({"usage": usage})
+elif op == "lambda get-function" or op == "lambda get-function-configuration":
+    name = option("--function-name")
+    if name not in state["lambdas"]:
+        done(255)
+    out = state["lambdas"][name].get("sha", "none") if "CodeSha256" in query else f"arn:{name.removeprefix('deerflow-')}"
+elif op in ("lambda create-function", "lambda update-function-code"):
+    name = option("--function-name")
+    function = state["lambdas"].setdefault(name, {})
+    function["sha"] = hashlib.sha256(Path(option("--zip-file").removeprefix("fileb://")).read_bytes()).hexdigest()
+    if option("--environment").startswith("file://"):
+        function["env"] = document(option("--environment"))["Variables"]
+elif op == "lambda update-function-configuration":
+    state["lambdas"][option("--function-name")]["env"] = document(option("--environment"))["Variables"]
+elif op == "lambda get-policy":
+    out = state["lambdas"].get(option("--function-name"), {}).get("permission", "")
+elif op == "lambda add-permission":
+    state["lambdas"][option("--function-name")]["permission"] = option("--statement-id")
+elif op == "lambda invoke":
+    os.environ.update(state["lambdas"]["deerflow-meter"]["env"])
+    sys.path[:0] = [str(SCRIPTS / "breaker")]
+    import meter
+
+    class CloudWatch:
+        def get_metric_data(self, **request):
+            answer = metric_data(request["MetricDataQueries"])
+            # The window of the batch holds only the batch.
+            for item in answer["MetricDataResults"]:
+                if item["Id"] == "sonnet_input":
+                    item["Values"] = [item["Values"][0] - float(os.environ.get("ESTIMATE", "0.5")) / 2.2 * 1e6]
+            return answer
+
+    result = meter.handler(json.loads(option("--payload")), None, cloudwatch=CloudWatch())
+    Path(args[-1]).write_text(json.dumps(result))
+    out = "{}"
+elif op == "iam get-role":
+    if option("--role-name") not in state["roles"]:
+        done(255)
+    out = "arn:role"
+elif op == "dlm create-default-role":
+    state["roles"].append("AWSDataLifecycleManagerDefaultRole")
+elif op == "iam create-role":
+    state["roles"].append(option("--role-name"))
+elif op in ("iam create-policy", "iam create-policy-version"):
+    state["instance_policy"] = Path(option("--policy-document").removeprefix("file://")).read_text()
+    state["log"].append("instance-policy")
+elif op in ("iam get-policy", "iam get-instance-profile"):
+    out = "1"
+elif op in ("iam list-policy-versions", "iam put-role-policy", "iam put-role-permissions-boundary", "iam attach-role-policy",
+            "iam create-instance-profile", "iam add-role-to-instance-profile"):
+    pass
+elif op in ("events put-rule", "events put-targets"):
+    out = "0" if "targets" in args[1] else "arn:rule"
+    state["log"].append(args[1])
+elif op == "dlm get-lifecycle-policies":
+    out = "policy-1"
+elif op == "budgets describe-budget":
+    out = state["budget"]["BudgetLimit"]["Amount"] if "Amount" in query else json.dumps(state["budget"])
+elif op == "budgets update-budget":
+    state["budget"] = document(option("--new-budget"))
+    state["log"].append("update-budget")
 elif op == "iam list-role-policies":
     out = "\t".join(jmespath.search(query, {"PolicyNames": state["denies"]}))
 elif op == "iam delete-role-policy":
@@ -612,40 +952,30 @@ elif op == "iam delete-role-policy":
     if os.environ.get("INTERRUPTED_AT_DELETE"):
         done(130)
 elif op == "cloudwatch put-metric-alarm":
-    definition = json.loads(option("--cli-input-json"))
-    state["threshold"], state["metrics"] = definition["Threshold"], definition["Metrics"]
-    state["log"].append("put-alarm")
+    state["alarm_def"] = json.loads(option("--cli-input-json"))
+    state["threshold"] = state["alarm_def"]["Threshold"]
+    state["log"].append(f"put-alarm {state['threshold']:g}")
+    # Any spend is over a threshold this small, so the breaker runs.
+    if state["threshold"] < 1:
+        state["denies"], state["alarm"] = ["deerflow-breaker-deny-33333333-3333-4333-8333-333333333333"], "ALARM"
 elif op == "cloudwatch set-alarm-state":
-    state["alarm"] = os.environ.get("ALARM_AFTER_RESET", "OK")
+    transition(option("--state-value"))
     state["log"].append("set-alarm-state")
-elif op == "cloudwatch describe-alarms" and "StateValue" in query and "Threshold" not in query:
-    out = state["alarm"]
-elif op == "cloudwatch describe-alarms" and "StateValue" in query:
-    out = f"{state['alarm']}\\t{state['threshold']}\\tTrue\\tarn:breaker"
-elif op == "cloudwatch describe-alarms" and query == "MetricAlarms[0].Metrics":
-    out = json.dumps(state["metrics"])
+    # CloudWatch evaluates the points again.
+    transition(os.environ.get("ALARM_AFTER_RESET", "OK"))
+elif op == "cloudwatch describe-alarms" and "Threshold" in query:
+    out = str(state["threshold"])
 elif op == "cloudwatch describe-alarms":
-    out = "s-id\\th-id"
+    definition = state["alarm_def"] or {"AlarmName": "deerflow-daily-spend", "Metrics": [], "Threshold": state["threshold"]}
+    out = json.dumps([{**definition, "OKActions": [], "InsufficientDataActions": [], "StateValue": state["alarm"]}])
 elif op == "cloudwatch get-metric-data":
-    # As CloudWatch answers: one result for each query that asks to be returned.
-    # An empty series is Complete, and the expression fills it with zero.
-    estimate = os.environ.get("ESTIMATE", "0.5")
-    empty = os.environ.get("EMPTY_SERIES", "").split(",")
-    results = []
-    for metric in json.loads(option("--metric-data-queries")):
-        name = metric["Id"]
-        if not metric.get("ReturnData", True) or name == os.environ.get("ABSENT_SERIES"):
-            continue
-        if name == "dollars":
-            status, values = os.environ.get("METRIC_STATUS", "Complete"), [] if estimate == "None" else [float(estimate)]
-        else:
-            status = "PartialData" if name == os.environ.get("PARTIAL_SERIES") else "Complete"
-            values = [] if "all" in empty or name in empty else [1000.0]
-        results.append({"Id": name, "Label": name, "Timestamps": ["2026-12-30T00:00:00+00:00"] * len(values), "Values": values, "StatusCode": status})
-    answer = {"MetricDataResults": results, "Messages": []}
-    out = "\\t".join(str(item) for item in jmespath.search(query, answer)) if query else json.dumps(answer)
+    out = json.dumps(metric_data(document(option("--metric-data-queries"))))
 elif op == "cloudwatch get-metric-statistics":
-    out = "5.0"
+    value = os.environ.get("POINT")
+    age = float(os.environ.get("POINT_AGE", "0"))
+    out = json.dumps([] if value == "none" else [{"Timestamp": stamp(-age), "Maximum": float(value) if value else price()}])
+elif op == "cloudwatch describe-alarm-history" and option("--history-item-type") == "StateUpdate":
+    out = json.dumps(state["history"])
 elif op == "cloudwatch describe-alarm-history":
     out = "Successfully executed action arn:aws:lambda"
 elif op == "logs filter-log-events":
@@ -671,9 +1001,7 @@ elif op == "ssm start-session":
         out = "VALUE hostname app.example.test\\nVALUE access-team team\\nVALUE access-aud aud123\\n"
     if step.endswith("checks.sh models"):
         denies = state["denies"] and not os.environ.get("DENY_IGNORED")
-        out = "".join(f"MODEL {name} {'denied' if denies else 'answers'}\\n" for name in ("sonnet", "haiku"))
-        if state["threshold"] < 1:
-            state["denies"], state["alarm"] = ["deerflow-breaker-deny-33333333-3333-4333-8333-333333333333"], "ALARM"
+        out = "".join(f"MODEL {m['name']} {'denied' if denies else 'answers'}\\n" for m in MODELS)
     failed = step == os.environ.get("FAIL_STEP")
     if os.environ.get("HOST_ROOT"):
         # The script really runs, with the shell options the host uses: none.
@@ -706,6 +1034,7 @@ def deploy(tmp_path):
         "REF": "a" * 40,
         "STACK": "deerflow",
         "EXPECTED_ACCOUNT_ID": "111122223333",
+        "WAIT_TRIES": "3",
     }
 
     def run(*arguments, script="deploy.sh", **extra):
@@ -1084,67 +1413,48 @@ NEW_DENY = "deerflow-breaker-deny-22222222-2222-4222-8222-222222222222"
 
 @posix
 def test_reset_removes_the_deny_last(deploy):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM", threshold=0.000001)
+    deploy.change(denies=[DENY_NAME], alarm="ALARM")
     result, log, _ = deploy(script="breaker-reset.sh")
     assert result.returncode == 0, result.stderr
-    assert log == ["put-alarm", "set-alarm-state", f"delete {DENY_NAME}"]
+    assert log == ["put-alarm 10", "set-alarm-state", f"delete {DENY_NAME}"]
 
 
 @posix
 @pytest.mark.parametrize(
     "broken",
     [
-        {"FAIL_OP": "ssm get-parameters"},
+        {"FAIL_OP": "ssm get-parameter"},
         {"FAIL_OP": "cloudwatch put-metric-alarm"},
         {"FAIL_OP": "cloudwatch set-alarm-state"},
         {"FAIL_OP": "cloudwatch describe-alarms"},
+        {"FAIL_OP": "cloudwatch describe-alarm-history"},
+        {"FAIL_OP": "cloudwatch get-metric-statistics"},
         {"FAIL_OP": "cloudwatch get-metric-data"},
+        {"FAIL_OP": "bedrock list-inference-profiles"},
         {"FAIL_OP": "iam list-role-policies"},
         {"ALARM_AFTER_RESET": "ALARM"},
         {"ESTIMATE": "25.0"},
-        {"ESTIMATE": "25.0", "NO_USAGE": "1"},
-        {"ESTIMATE": "None"},
-        {"ESTIMATE": "None", "NO_USAGE": "1"},
+        {"ESTIMATE": "10.0", "POINT": "1"},
+        {"POINT": "10"},
+        {"POINT": "none"},
+        {"POINT_AGE": "600"},
         {"METRIC_STATUS": "PartialData"},
-        {"METRIC_STATUS": "InternalError", "ESTIMATE": "None", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
-        {"PARTIAL_SERIES": "haiku_output"},
-        {"PARTIAL_SERIES": "haiku_output", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
-        {"ABSENT_SERIES": "sonnet_input"},
-        {"ABSENT_SERIES": "sonnet_input", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
-        {"ABSENT_SERIES": "dollars", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
-        {"ESTIMATE": "10", "NO_USAGE": "1"},
-        {"ESTIMATE": "25.0", "EMPTY_SERIES": "all", "NO_USAGE": "1"},
+        {"METRIC_STATUS": "InternalError"},
     ],
 )
 def test_a_reset_that_cannot_verify_the_alarm_keeps_the_deny(deploy, broken):
     deploy.change(denies=[DENY_NAME], alarm="ALARM")
-    result, log, _ = deploy(script="breaker-reset.sh", **broken)
+    result, _, _ = deploy(script="breaker-reset.sh", **broken)
     assert result.returncode != 0
     assert deploy.read()["denies"] == [DENY_NAME]
 
 
 @posix
-def test_a_day_without_usage_resets_only_when_the_owner_says_so(deploy):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM")
-    # CloudWatch reports a day without any token data as a Complete zero dollars.
-    silent = {"EMPTY_SERIES": "all", "ESTIMATE": "0.0"}
-    result, _, _ = deploy(script="breaker-reset.sh", **silent)
-    assert result.returncode != 0 and "NO_USAGE=1" in result.stderr
-    assert "sonnet_input" in result.stdout and "haiku_cachewriteinput" in result.stdout
-    assert deploy.read()["denies"] == [DENY_NAME]
-    result, _, _ = deploy(script="breaker-reset.sh", NO_USAGE="1", **silent)
-    assert result.returncode == 0, result.stderr
-    assert deploy.read()["denies"] == []
-
-
-@posix
-def test_a_reset_works_when_one_model_was_not_used(deploy):
-    deploy.change(denies=[DENY_NAME], alarm="ALARM")
-    unused = ",".join(f"haiku_{kind}" for kind in ("input", "output", "cachereadinput", "cachewriteinput"))
-    result, _, _ = deploy(script="breaker-reset.sh", EMPTY_SERIES=unused)
-    assert result.returncode == 0, result.stderr
-    assert "haiku_output" in result.stdout and "sonnet_" not in result.stdout
-    assert deploy.read()["denies"] == []
+def test_a_reset_refuses_an_alarm_that_does_not_hold_the_stored_cap_and_writes_nothing(deploy):
+    deploy.change(denies=[DENY_NAME], alarm="ALARM", threshold=0.000001)
+    result, log, _ = deploy(script="breaker-reset.sh")
+    assert result.returncode != 0 and "not the stored cap" in result.stderr
+    assert log == [] and deploy.read()["denies"] == [DENY_NAME]
 
 
 @posix
@@ -1163,6 +1473,141 @@ def test_a_trip_during_the_reset_is_not_cleared(deploy, interrupted):
     result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1", **interrupted)
     assert result.returncode != 0
     assert deploy.read()["denies"] == [NEW_DENY]
+
+
+@posix
+def test_a_late_trip_keeps_the_denies_that_are_left(deploy):
+    second = DENY_NAME.replace("1", "4")
+    deploy.change(denies=[DENY_NAME, second], alarm="ALARM")
+    result, _, _ = deploy(script="breaker-reset.sh", TRIPS_DURING_DELETE="1")
+    assert result.returncode != 0
+    assert deploy.read()["denies"] == [second, NEW_DENY]
+
+
+OWNER = {"DAILY_CAP_USD": "30", "BUDGET_EMAIL": "x@example.test"}
+
+
+def _bootstrap(deploy, **extra):
+    return deploy(script="bootstrap-iam.sh", **{**OWNER, **extra})
+
+
+def _cut_over(state) -> bool:
+    return state["threshold"] == 30 and state["alarm_def"]["MetricName"] == "EstimatedDailyDollars" and state["alarm"] == "OK"
+
+
+@posix
+def test_bootstrap_proves_the_meter_before_it_moves_the_alarm_and_widens_the_role(deploy):
+    result, log, _ = _bootstrap(deploy)
+    assert result.returncode == 0, result.stderr
+    order = [log.index(entry) for entry in ("put-targets", "paid-call", "put daily-cap", "put-alarm 30", "set-alarm-state", "instance-policy", "update-budget", "put model-arns")]
+    assert order == sorted(order) and log.count("paid-call") == 10
+    state = deploy.read()
+    assert _cut_over(state)
+    assert json.loads(state["params"]["model-arns"]) == ARNS
+    assert state["params"]["sonnet-profile-arn"] == "x"  # kept for the application undo
+    assert state["budget"]["BudgetLimit"]["Amount"] == "1018" and state["budget"]["CostFilters"] == {"TagKeyValue": ["user:app$deerflow"]}
+    assert "CalculatedSpend" not in state["budget"]
+    assert json.loads(state["instance_policy"])["Statement"][0]["Resource"] == list(ARNS.values())
+
+    again, log, _ = _bootstrap(deploy)
+    assert again.returncode == 0, again.stderr
+    assert "paid-call" not in log
+
+
+@posix
+def test_bootstrap_creates_the_profiles_and_the_meter_on_an_empty_account(deploy):
+    deploy.change(profiles={}, lambdas={}, roles=[], params={})
+    result, log, _ = _bootstrap(deploy)
+    assert result.returncode == 0, result.stderr
+    assert [entry for entry in log if entry.startswith("create-profile")] == [f"create-profile {model['profile_name']}" for model in MODELS]
+    assert _cut_over(deploy.read())
+
+
+@posix
+@pytest.mark.parametrize(
+    "failing",
+    [
+        "bedrock list-inference-profiles",
+        "bedrock get-inference-profile",
+        "iam put-role-policy",
+        "lambda create-function",
+        "events put-targets",
+        "lambda get-function-configuration",
+        "ssm put-parameter",
+        "lambda invoke",
+        "cloudwatch get-metric-statistics",
+        "cloudwatch get-metric-data",
+        "cloudwatch put-metric-alarm",
+        "cloudwatch set-alarm-state",
+        "cloudwatch describe-alarms",
+        "iam create-policy-version",
+        "budgets update-budget",
+    ],
+)
+def test_bootstrap_stopped_anywhere_keeps_a_cutoff_and_finishes_on_the_next_run(deploy, failing):
+    stopped, _, _ = _bootstrap(deploy, FAIL_OP=failing)
+    assert stopped.returncode != 0
+    state = deploy.read()
+    # The old alarm stays until the new one is written, and the role widens only
+    # after the new one is armed.
+    assert state["threshold"] in (10.0, 30)
+    if state["instance_policy"] != "two models":
+        assert _cut_over(state)
+
+    again, _, _ = _bootstrap(deploy)
+    assert again.returncode == 0, again.stderr
+    assert _cut_over(deploy.read()) and deploy.read()["calls"] == 10
+
+
+@posix
+def test_a_batch_that_died_between_calls_is_not_paid_again_without_the_owner(deploy):
+    stopped, _, _ = _bootstrap(deploy, FAIL_OP="bedrock-runtime converse")
+    assert stopped.returncode != 0
+    again, log, _ = _bootstrap(deploy)
+    assert again.returncode != 0 and "NEW_PROOF_BATCH=1" in again.stderr
+    assert "paid-call" not in log and deploy.read()["threshold"] == 10.0
+    approved, _, _ = _bootstrap(deploy, NEW_PROOF_BATCH="1")
+    assert approved.returncode == 0, approved.stderr
+
+
+@posix
+@pytest.mark.parametrize(
+    "broken",
+    [{"NO_CACHE": "1"}, {"OTHER_TRAFFIC": "7"}],
+)
+def test_a_proof_that_does_not_hold_stops_before_the_cutover(deploy, broken):
+    stopped, log, _ = _bootstrap(deploy, **broken)
+    assert stopped.returncode != 0 and "NEW_PROOF_BATCH=1" in stopped.stderr
+    assert log.count("paid-call") == 10
+    state = deploy.read()
+    assert state["threshold"] == 10.0 and state["instance_policy"] == "two models" and state["params"]["daily-cap"] == "10"
+    again, log, _ = _bootstrap(deploy, **broken)
+    assert again.returncode != 0 and "paid-call" not in log
+
+
+@posix
+@pytest.mark.parametrize("broken", [{"POINT": "3"}, {"POINT": "none"}, {"POINT_AGE": "600"}, {"ALARM_AFTER_RESET": "ALARM"}, {"PROFILE_SOURCE": "anthropic.claude-haiku-5-5"}])
+def test_the_role_is_not_widened_without_a_publishing_meter_and_an_ok_alarm(deploy, broken):
+    result, log, _ = _bootstrap(deploy, **broken)
+    assert result.returncode != 0
+    assert "instance-policy" not in log and "put model-arns" not in log
+
+
+@posix
+def test_an_interrupted_cap_change_is_finished_by_bootstrap_not_by_reset(deploy):
+    assert _bootstrap(deploy)[0].returncode == 0
+    stopped, _, _ = _bootstrap(deploy, DAILY_CAP_USD="40", FAIL_OP="cloudwatch put-metric-alarm")
+    assert stopped.returncode != 0 and deploy.read()["params"]["daily-cap"] == "40"
+    deploy.change(denies=[DENY_NAME])
+    refused, log, _ = deploy(script="breaker-reset.sh")
+    assert refused.returncode != 0 and log == []
+
+    finished, log, _ = _bootstrap(deploy, DAILY_CAP_USD="40")
+    assert finished.returncode == 0 and "paid-call" not in log, finished.stderr
+    assert deploy.read()["denies"] == [DENY_NAME]
+    reset, _, _ = deploy(script="breaker-reset.sh")
+    assert reset.returncode == 0, reset.stderr
+    assert deploy.read()["denies"] == [] and deploy.read()["threshold"] == 40
 
 
 @posix
@@ -1282,7 +1727,7 @@ def test_breaker_check_fails_when_the_models_still_answer(deploy):
     deploy()
     result, log, _ = deploy("breaker", script="accept.sh", DENY_IGNORED="1")
     assert result.returncode != 0
-    assert "both models to be denied" in result.stderr
+    assert "all 5 models to be denied" in result.stderr
     assert "delete deerflow-breaker-deny-33333333-3333-4333-8333-333333333333" in log
 
 
@@ -1351,6 +1796,8 @@ def _container_script(name: str, *arguments, cwd=None, **env):
 
 
 def _gateway_stream(fault):
+    turns = []
+
     def respond(path, body, headers):
         if path.startswith("/model/"):
             return ANSWER if fault == "direct call allowed" else DENIED
@@ -1362,16 +1809,19 @@ def _gateway_stream(fault):
             run = {"status": "error", "error": REFUSAL} if fault == "model refused" else {"status": "success"}
             return 200, {"Content-Type": "application/json"}, json.dumps(run).encode()
         prompt = body["input"]["messages"][0]["content"]
-        nonce = re.search(r"echo (\w+)-", prompt)[1]
-        tool = {"type": "tool", "content": f"{nonce}-42", "status": "success"}
-        if fault in ("no tool call", "model refused"):
+        nonce = re.search(r"echo (\w+)-", prompt)
+        turns.append(prompt)
+        tool = {"type": "tool", "content": f"{nonce[1]}-42", "status": "success"} if nonce else None
+        if not nonce:
+            pass
+        elif fault in ("no tool call", "model refused"):
             tool = None
         elif fault == "tool error":
             tool["status"] = "error"
         elif fault == "tool did not run":
             tool["content"] = "command not found"
         chunks = [{"type": "AIMessageChunk", "id": "m1", "content": text} for text in ("do", "ne")]
-        if fault == "one block":
+        if fault == "one block" or (fault == "no second answer" and not nonce):
             chunks = chunks[:1]
         events = ([("messages", [tool, {}])] if tool else []) + [("messages", [chunk, {}]) for chunk in chunks]
         if fault == "run error":
@@ -1388,24 +1838,34 @@ def _gateway_stream(fault):
 REFUSAL = "ValidationException: tools.8 is refused"
 
 
-@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "run error", "model refused", "stream cut", "direct call allowed"])
-def test_chat_check(fault):
+def _site_config(tmp_path, models):
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"models": models}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "no second answer", "run error", "model refused", "stream cut", "direct call allowed"])
+def test_chat_check(tmp_path, fault):
+    _site_config(tmp_path, [{"name": "m", "base_model_id": "vendor.m"}])
     with _http(_gateway_stream(fault)) as url:
-        result = _container_script("check_chat.py", ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
+        result = _container_script("check_chat.py", cwd=tmp_path, ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
     assert (result.returncode == 0) is (fault is None), result.stdout + result.stderr
     if fault == "model refused":
         assert f"the run failed: error: {REFUSAL}" in result.stderr, result.stderr
 
 
+UNAUTHORIZED = (403, DENIED[1], b'{"message": "not authorized"}')
+# A stream that opens and holds nothing.
+STREAM = (200, {"Content-Type": "application/vnd.amazon.eventstream"}, b"")
+
+
 @pytest.mark.parametrize(
-    ("response", "succeeds", "word"),
-    [(ANSWER, True, "answers"), (DENIED, True, "denied"), ((403, DENIED[1], b'{"message": "not authorized"}'), False, "")],
+    ("plain", "stream", "word"),
+    [(ANSWER, STREAM, "answers"), (DENIED, DENIED, "denied"), (ANSWER, DENIED, "mixed"), (UNAUTHORIZED, UNAUTHORIZED, None), (ANSWER, UNAUTHORIZED, None)],
 )
-def test_model_check(tmp_path, response, succeeds, word):
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"models": [{"name": "m", "model": "profile-1"}]}), encoding="utf-8")
-    with _http(lambda *args: response) as url:
+def test_model_check(tmp_path, plain, stream, word):
+    _site_config(tmp_path, [{"name": "m", "model": "profile-1"}])
+    with _http(lambda path, *rest: stream if path.endswith("converse-stream") else plain) as url:
         result = _container_script("check_models.py", cwd=tmp_path, AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
-    assert (result.returncode == 0) is succeeds, result.stderr
+    assert (result.returncode == 0) is (word is not None), result.stderr
     assert result.stdout == (f"MODEL m {word}\n" if word else "")
 
 

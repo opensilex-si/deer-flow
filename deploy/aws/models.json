@@ -1,0 +1,59 @@
+{
+  "common": {
+    "use": "langchain_aws:ChatBedrockConverse",
+    "region_name": "us-east-1",
+    "max_tokens": 8192,
+    "supports_thinking": false,
+    "supports_vision": true,
+    "request_admission": {"group": "bedrock", "requests_per_minute": 20, "tokens_per_minute": 600000}
+  },
+  "models": [
+    {
+      "key": "sonnet",
+      "name": "claude-sonnet-5-6",
+      "display_name": "Claude Sonnet 5.6",
+      "source": "us.anthropic.claude-sonnet-5-6",
+      "profile_name": "deerflow-sonnet",
+      "config": {"provider": "anthropic"},
+      "prices": {"input": 2.2, "cache_write": 2.75, "cache_read": 0.11, "output": 11.0}
+    },
+    {
+      "key": "haiku",
+      "name": "claude-haiku-5-5",
+      "display_name": "Claude Haiku 5.5",
+      "source": "us.anthropic.claude-haiku-5-5",
+      "profile_name": "deerflow-haiku",
+      "config": {"provider": "anthropic", "disable_streaming": false},
+      "prices": {"input": 0.11, "cache_write": 0.11, "cache_read": 0.11, "output": 0.55}
+    },
+    {
+      "key": "sol",
+      "name": "gpt-6.2-sol",
+      "display_name": "GPT-6.2 Sol",
+      "source": "us.openai.gpt-6.2-sol",
+      "profile_name": "deerflow-gpt-sol",
+      "config": {"provider": "openai", "disable_streaming": false, "additional_model_request_fields": {"reasoning": {"effort": "medium"}}},
+      "prices": {"input": 2.2, "cache_write": 2.75, "cache_read": 0.11, "output": 11.0},
+      "long": {"above_input_tokens": 272000, "prices": {"input": 4.4, "cache_write": 5.5, "cache_read": 0.22, "output": 16.5}}
+    },
+    {
+      "key": "astra",
+      "name": "gpt-6.2-astra",
+      "display_name": "GPT-6.2 Astra",
+      "source": "us.openai.gpt-6.2-astra",
+      "profile_name": "deerflow-gpt-astra",
+      "config": {"provider": "openai", "disable_streaming": false, "additional_model_request_fields": {"reasoning": {"effort": "medium"}}},
+      "prices": {"input": 8.8, "cache_write": 11.0, "cache_read": 0.44, "output": 44.0},
+      "long": {"above_input_tokens": 272000, "prices": {"input": 17.6, "cache_write": 22.0, "cache_read": 0.88, "output": 66.0}}
+    },
+    {
+      "key": "kimi",
+      "name": "kimi-k3.1",
+      "display_name": "Kimi K3.1",
+      "source": "us.moonshotai.kimi-k3.1",
+      "profile_name": "deerflow-kimi",
+      "config": {"provider": "moonshotai", "disable_streaming": false, "additional_model_request_fields": {"reasoning_effort": "medium"}},
+      "prices": {"input": 4.4, "cache_write": 5.5, "cache_read": 0.22, "output": 22.0}
+    }
+  ]
+}

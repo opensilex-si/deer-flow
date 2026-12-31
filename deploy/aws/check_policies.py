@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import registry
+
 HERE = Path(__file__).resolve().parent
 ACCOUNT = "111122223333"
 PROFILE = f"arn:aws:bedrock:us-east-1:{ACCOUNT}:application-inference-profile"
@@ -18,11 +20,22 @@ DENY = {"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Action": "bed
 LIST_KEYS = {"aws:TagKeys"}
 
 
+def instance_profiles() -> dict[str, dict]:
+    """Stand-ins for the account's profiles: ids SONNET_ID, HAIKU_ID, ..."""
+    return {
+        model["key"]: {
+            "arn": f"{PROFILE}/{model['key'].upper()}_ID",
+            "models": [f"arn:aws:bedrock:{region}::foundation-model/{registry.base_model(model['source'])}" for region in ("us-east-1", "us-east-2", "us-west-2")],
+        }
+        for model in registry.registry()["models"]
+    }
+
+
 def policies() -> dict[str, str]:
-    instance = (HERE / "policies" / "instance.template.json").read_text(encoding="utf-8")
-    for name, value in {"__ACCOUNT__": ACCOUNT, "__SONNET_PROFILE_ARN__": f"{PROFILE}/SONNET_ID", "__HAIKU_PROFILE_ARN__": f"{PROFILE}/HAIKU_ID"}.items():
-        instance = instance.replace(name, value)
-    return {"deploy": (HERE / "policies" / "deploy.json").read_text(encoding="utf-8"), "instance": instance}
+    return {
+        "deploy": (HERE / "policies" / "deploy.json").read_text(encoding="utf-8"),
+        "instance": registry.instance_policy(ACCOUNT, instance_profiles()),
+    }
 
 
 def aws(*arguments: str) -> dict:

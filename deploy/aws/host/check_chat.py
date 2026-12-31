@@ -1,6 +1,7 @@
-"""One real run per model through the Gateway, and one refused direct call.
+"""Two real runs per model through the Gateway, and the refused direct calls.
 
-Runs inside the Gateway container. Costs a few cents. It uses the HTTP API, so
+The first run makes a tool call, the second continues the same thread. Runs
+inside the Gateway container. Costs under a dollar. It uses the HTTP API, so
 that the run takes the path of a user's run.
 """
 
@@ -10,6 +11,7 @@ import secrets
 import urllib.request
 
 import boto3
+import yaml
 from botocore.exceptions import ClientError
 
 ORIGIN = os.environ.get("ORIGIN", "http://127.0.0.1:8001")
@@ -43,18 +45,16 @@ def text(content) -> str:
     return "".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text")
 
 
-for model in ("claude-sonnet-5-6", "claude-haiku-5-5"):
-    with send("/api/threads", {}) as response:
-        thread = json.load(response)["thread_id"]
-    nonce = "accept" + secrets.token_hex(4)
+def run(thread: str, model: str, prompt: str) -> tuple[list, int]:
+    """One run to its end: the tool messages, and the pieces of the longest answer."""
     body = {
         "assistant_id": "lead_agent",
-        "input": {"messages": [{"type": "human", "content": f"Run the shell command `echo {nonce}-$((6*7))` with your bash tool, then say in one sentence what it printed."}]},
+        "input": {"messages": [{"type": "human", "content": prompt}]},
         "context": {"model_name": model},
         "stream_mode": ["messages-tuple"],
         "on_disconnect": "cancel",
     }
-    seen, chunks, ran = [], {}, False
+    seen, chunks, tools = [], {}, []
     with send(f"/api/threads/{thread}/runs/stream", body) as stream:
         run_url = stream.headers["Content-Location"]
         for name, data in events(stream):
@@ -63,27 +63,43 @@ for model in ("claude-sonnet-5-6", "claude-haiku-5-5"):
                 continue
             message = data[0]
             if message.get("type") == "tool":
-                # The shell computed 42, so the command ran in the sandbox.
-                ran = ran or (message.get("status") != "error" and f"{nonce}-42" in text(message.get("content")))
+                tools.append(message)
             elif message.get("type") == "AIMessageChunk" and text(message.get("content")):
                 chunks[message["id"]] = chunks.get(message["id"], 0) + 1
     # A refused model call ends the run in error with no `error` frame.
     with send(run_url) as response:
-        run = json.load(response)
-    assert run["status"] == "success" and "error" not in seen, f"{model}: the run failed: {run['status']}: {run.get('error')}"
+        result = json.load(response)
+    assert result["status"] == "success" and "error" not in seen, f"{model}: the run failed: {result['status']}: {result.get('error')}"
     assert "end" in seen, f"{model}: the stream did not end"
-    assert ran, f"{model}: no successful tool call"
-    assert max(chunks.values(), default=0) >= 2, f"{model}: the answer did not arrive in pieces"
-    print(f"ok: {model} streamed to the end with a tool call")
+    return tools, max(chunks.values(), default=0)
 
-try:
-    boto3.client("bedrock-runtime", region_name="us-east-1").converse(
-        modelId="us.anthropic.claude-haiku-5-5",
-        messages=[{"role": "user", "content": [{"text": "hi"}]}],
-        inferenceConfig={"maxTokens": 1},
-    )
-except ClientError as error:
-    assert error.response["Error"]["Code"] == "AccessDeniedException", error
-    print("ok: a direct system-profile call is refused")
-else:
-    raise SystemExit("FAIL: the role can call a system profile directly")
+
+with open("config.yaml", encoding="utf-8") as handle:
+    models = yaml.safe_load(handle)["models"]
+
+for model in (entry["name"] for entry in models):
+    with send("/api/threads", {}) as response:
+        thread = json.load(response)["thread_id"]
+    nonce = "accept" + secrets.token_hex(4)
+    tools, pieces = run(thread, model, f"Run the shell command `echo {nonce}-$((6*7))` with your bash tool, then say in one sentence what it printed.")
+    # The shell computed 42, so the command ran in the sandbox.
+    ran = any(message.get("status") != "error" and f"{nonce}-42" in text(message.get("content")) for message in tools)
+    assert ran, f"{model}: no successful tool call"
+    assert pieces >= 2, f"{model}: the answer did not arrive in pieces"
+    _, pieces = run(thread, model, "Now write the numbers from one to twenty in words.")
+    assert pieces >= 2, f"{model}: the second turn did not stream an answer"
+    print(f"ok: {model} streamed two turns to the end, one with a tool call")
+
+runtime = boto3.client("bedrock-runtime", region_name="us-east-1")
+for entry in models:
+    base = entry["base_model_id"]
+    # Bedrock may reject a bare foundation model before it asks IAM.
+    for model_id, refusals in ((f"us.{base}", {"AccessDeniedException"}), (base, {"AccessDeniedException", "ValidationException"})):
+        for call in (runtime.converse, runtime.converse_stream):
+            try:
+                call(modelId=model_id, messages=[{"role": "user", "content": [{"text": "hi"}]}], inferenceConfig={"maxTokens": 16})
+            except ClientError as error:
+                assert error.response["Error"]["Code"] in refusals, error
+            else:
+                raise SystemExit(f"FAIL: the role can call {model_id} directly")
+    print(f"ok: direct calls past the profile of {entry['name']} are refused")

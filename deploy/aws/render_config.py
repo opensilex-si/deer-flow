@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Write config.yaml from config.example.yaml and config.overlay.yaml.
+"""Write config.yaml from config.example.yaml, config.overlay.yaml and models.json.
 
 A mapping in the overlay updates the base mapping one level deep. Every other
 value replaces the base value.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
 from pathlib import Path
 
+import registry
 import yaml
 
 
-def render(base_text: str, overlay_text: str, values: dict[str, str]) -> str:
+def render(base_text: str, overlay_text: str, values: dict[str, str], model_arns: dict[str, str]) -> str:
     for name, value in values.items():
         overlay_text = overlay_text.replace(f"__{name}__", value)
     missing = sorted(set(re.findall(r"__([A-Z0-9_]+)__", re.sub(r"(?m)^\s*#.*$", "", overlay_text))))
@@ -26,6 +28,7 @@ def render(base_text: str, overlay_text: str, values: dict[str, str]) -> str:
             config[key] = {**config[key], **value}
         else:
             config[key] = value
+    config["models"] = registry.config_models(model_arns)
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
@@ -35,10 +38,11 @@ def main() -> int:
     parser.add_argument("--overlay", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument("--model-arns", required=True, help="JSON {model key: application profile ARN}")
     args = parser.parse_args()
     values = dict(item.split("=", 1) for item in args.set)
     try:
-        text = render(args.base.read_text(encoding="utf-8"), args.overlay.read_text(encoding="utf-8"), values)
+        text = render(args.base.read_text(encoding="utf-8"), args.overlay.read_text(encoding="utf-8"), values, json.loads(args.model_arns))
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1

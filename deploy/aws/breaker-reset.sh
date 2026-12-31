@@ -1,50 +1,39 @@
 #!/usr/bin/env bash
-# Owner only. Re-arm the alarm, prove it is healthy and below the cap, then
-# remove the spend cutoff. If this stops anywhere earlier, model calls stay
-# refused. Only the trips seen here are removed, so a later trip keeps its deny.
-# An alarm acts only on a state change, so the state is set to OK for a later
-# trip to be acted on.
+# Owner only. Re-arm the alarm, wait until CloudWatch has evaluated it, the
+# meter and an independent price are both under the cap, then remove the spend
+# cutoff. If this stops anywhere earlier, model calls stay refused. Only the
+# trips seen at the start are removed, so a later trip keeps its deny.
 #
-# After a day with no model calls there is no metric to read. Check in the
-# console that there were none, then run with NO_USAGE=1.
+# This changes no cap. After an interrupted cap change, run bootstrap-iam.sh
+# again with the cap you want, then this.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deploy/aws/common.sh
 . "$HERE/common.sh"
+# shellcheck source=deploy/aws/breaker/watch.sh
+. "$HERE/breaker/watch.sh"
 require_account
-
-alarm_name=deerflow-daily-spend
-describe() { # query [output]
-    aws cloudwatch describe-alarms --alarm-names "$alarm_name" --query "MetricAlarms[0].$1" --output "${2:-text}"
-}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 cap=$(aws ssm get-parameter --name /deerflow/daily-cap --query Parameter.Value --output text)
-bash "$HERE/breaker/put-alarm.sh" "$cap"
-aws cloudwatch set-alarm-state --alarm-name "$alarm_name" --state-value OK --state-reason "reset by owner"
+# Before any write: writing the alarm would hide a mismatch.
+threshold=$(aws cloudwatch describe-alarms --alarm-names "$alarm_name" --query "MetricAlarms[0].Threshold" --output text)
+awk -v a="$threshold" -v b="$cap" 'BEGIN { exit !(a != "None" && a + 0 == b + 0) }' ||
+    die "the alarm threshold ($threshold) is not the stored cap ($cap); run bootstrap-iam.sh with the cap you want"
+function_arn=$(aws lambda get-function --function-name deerflow-breaker --query Configuration.FunctionArn --output text)
 
-# Listed before the health check. A later trip is not in the list, and an earlier
-# one has put the alarm in ALARM, which the check refuses.
+# Listed once, before the re-arm. A later trip is not in the list.
 trips=$(deny_policies)
 
-function_arn=$(aws lambda get-function --function-name deerflow-breaker --query Configuration.FunctionArn --output text)
-# shellcheck disable=SC2016 # JMESPath literals
-health=$(describe '[StateValue,Threshold,ActionsEnabled,AlarmActions[0]]')
-read -r state threshold enabled action <<<"$health"
-# shellcheck disable=SC2015 # die runs when any condition fails
-[ "$state" = OK ] && [ "$enabled" = True ] && [ "$action" = "$function_arn" ] &&
-    awk -v a="$threshold" -v b="$cap" 'BEGIN { exit !(a + 0 == b + 0) }' ||
-    die "the alarm is not healthy ($health); the deny stays"
-# The alarm returns only the estimate. Ask for the token series as well.
-queries=$(describe Metrics json |
-    python3 -c 'import json, sys; print(json.dumps([{**q, "ReturnData": True} for q in json.load(sys.stdin)]))')
-now=$(date +%s)
-response=$(aws cloudwatch get-metric-data --metric-data-queries "$queries" --start-time "$((now - 86400))" \
-    --end-time "$now" --output json)
-python3 "$HERE/breaker/evidence.py" "$queries" "$response" "$cap"
+bash "$HERE/breaker/put-alarm.sh" "$cap"
+rearm_alarm "$work"
+await_alarm reset "$work" "$cap" "$function_arn" || die "the deny stays"
 
 [ -n "$trips" ] || echo "no deny policy on the role"
 for trip in $trips; do
+    await_alarm reset "$work" "$cap" "$function_arn" || die "the remaining denies stay"
     aws iam delete-role-policy --role-name deerflow-instance --policy-name "$trip"
     echo "removed the deny policy $trip"
 done

@@ -47,13 +47,12 @@ command -v aws >/dev/null || snap install aws-cli --classic
 parameter() {
     aws ssm get-parameter --name "/deerflow/$1" --query Parameter.Value --output text
 }
-sonnet=$(parameter sonnet-profile-arn)
-haiku=$(parameter haiku-profile-arn)
+model_arns=$(parameter model-arns)
 python3 "$REPO/deploy/aws/render_config.py" \
     --base "$REPO/config.example.yaml" \
     --overlay "$REPO/deploy/aws/config.overlay.yaml" \
     --out /data/config/config.yaml \
-    --set "SONNET_PROFILE_ARN=$sonnet" --set "HAIKU_PROFILE_ARN=$haiku"
+    --model-arns "$model_arns"
 printf 'DEER_FLOW_ENV=production\nGATEWAY_ENABLE_DOCS=false\n' >/data/config/deerflow.env
 
 # ── Sandbox images, then the stack ───────────────────────────────────────────

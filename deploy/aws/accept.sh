@@ -43,7 +43,7 @@ pre() {
 host_checks() {
     local instance
     instance=$(stack_output "$STACK" InstanceId)
-    echo "== 2. chat on both models"
+    echo "== 2. chat on every model"
     run_on_host "$instance" "bash $checks chat"
     echo "== 3. sandbox boundary"
     run_on_host "$instance" "bash $checks sandbox"
@@ -67,43 +67,35 @@ wait_for() { # label command...
 }
 
 breaker() {
-    local instance cap started model_ids
+    local instance cap started count saved
     instance=$(stack_output "$STACK" InstanceId)
     cap=$(aws ssm get-parameter --name /deerflow/daily-cap --query Parameter.Value --output text)
+    count=$(python3 "$HERE/registry.py" names | wc -l | tr -d ' ')
+    threshold() {
+        aws cloudwatch describe-alarms --alarm-names deerflow-daily-spend --query "MetricAlarms[0].Threshold" --output text
+    }
+    same_dollars() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a != "None" && a + 0 == b + 0) }'; }
+    all_answer() { [ "$(models "$instance" | grep -c ' answers$')" = "$count" ]; }
+    all_denied() { [ "$(models "$instance" | grep -c ' denied$')" = "$count" ]; }
     denied() { [ -n "$(deny_policies)" ]; }
 
     echo "== 5. breaker"
     local trips
     trips=$(deny_policies) || fail "cannot list the policies of the instance role"
     [ -z "$trips" ] || fail "a deny is already on the role; run breaker-reset.sh"
-    [ "$(models "$instance" | grep -c ' answers$')" = 2 ] || fail "both models must answer first"
-
-    # The same metrics the alarm reads, one profile at a time. Written again
-    # first, so that a METRIC_ID_FORM given to this run takes effect.
-    bash "$HERE/breaker/put-alarm.sh" "$cap"
-    model_ids=$(aws cloudwatch describe-alarms --alarm-names deerflow-daily-spend \
-        --query "MetricAlarms[0].Metrics[?MetricStat.Metric.MetricName=='OutputTokenCount'].MetricStat.Metric.Dimensions[0].Value" --output text)
-    [ "$(wc -w <<<"$model_ids")" -eq 2 ] || fail "the alarm does not name two profiles"
-    has_tokens() {
-        local total
-        total=$(aws cloudwatch get-metric-statistics --namespace AWS/Bedrock --metric-name OutputTokenCount \
-            --dimensions "Name=ModelId,Value=$1" --statistics Sum --period 86400 \
-            --start-time "$(($(date +%s) - 86400))" --end-time "$(date +%s)" \
-            --query 'sum(Datapoints[].Sum)' --output text)
-        [ "${total%.*}" -gt 0 ] 2>/dev/null
-    }
-    for id in $model_ids; do
-        wait_for "tokens for $id (if the models answer, try METRIC_ID_FORM=arn)" has_tokens "$id"
-        echo "ok: the metric has tokens for $id"
-    done
+    saved=$(threshold)
+    same_dollars "$saved" "$cap" || fail "the alarm threshold ($saved) is not the stored cap ($cap); run bootstrap-iam.sh"
+    all_answer || fail "all $count models must answer first"
 
     started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     restore() {
+        bash "$HERE/breaker/put-alarm.sh" "$saved"
+        same_dollars "$(threshold)" "$saved" || fail "the alarm did not go back to $saved dollars"
         bash "$HERE/breaker-reset.sh"
     }
     trap restore EXIT
+    # The calls above are in the meter's next estimate, which this trips on.
     bash "$HERE/breaker/put-alarm.sh" 0.000001
-    models "$instance" >/dev/null
     wait_for "the deny policy" denied
     history=$(aws cloudwatch describe-alarm-history --alarm-name deerflow-daily-spend --history-item-type Action \
         --start-date "$started" --query 'AlarmHistoryItems[].HistorySummary' --output text)
@@ -113,14 +105,12 @@ breaker() {
             --start-time "$(($(date +%s) - 3600))000" --query 'events[0].message' --output text 2>/dev/null | grep -q deerflow-breaker-deny
     }
     wait_for "the Lambda log" logged
-    both_denied() { [ "$(models "$instance" | grep -c ' denied$')" = 2 ]; }
-    wait_for "both models to be denied" both_denied
-    echo "ok: alarm action, log, policy and explicit deny on both models"
+    wait_for "all $count models to be denied" all_denied
+    echo "ok: alarm action, log, policy and explicit deny on every model"
 
     trap - EXIT
     restore
-    both_answer() { [ "$(models "$instance" | grep -c ' answers$')" = 2 ]; }
-    wait_for "both models to answer again" both_answer
+    wait_for "every model to answer again" all_answer
     echo "check 5 passed; the alarm is back at $cap dollars"
 }
 

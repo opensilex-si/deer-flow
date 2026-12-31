@@ -36,6 +36,14 @@ deny_policies() {
         { grep -E '^deerflow-breaker-deny(-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})?$' || true; }
 }
 
+# {key: application profile ARN} of the profiles that models.json names and the
+# account holds, written to the file $1. Its directory also gets $1.list.
+profile_arns() {
+    aws bedrock list-inference-profiles --type-equals APPLICATION \
+        --query "inferenceProfileSummaries[].[inferenceProfileName,inferenceProfileArn]" --output json >"$1.list" || return 1
+    python3 "$AWS_DIR/registry.py" arns "$1.list" >"$1"
+}
+
 # Every AWS call of these scripts passes here. A call that is not a plain read
 # first proves the account.
 aws() {

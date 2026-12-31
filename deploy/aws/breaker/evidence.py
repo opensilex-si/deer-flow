@@ -1,46 +1,81 @@
 #!/usr/bin/env python3
-"""Decide whether the metric data lets breaker-reset.sh remove the deny.
+"""Decide, from fresh facts, whether the alarm is armed and spend is under the cap.
 
-The alarm's `dollars` expression fills an empty series with zero, so only the
-token series themselves show whether there is data.
+  evidence.py armed <dir> <cap> <action-arn>    the alarm only
+  evidence.py reset <dir> <cap> <action-arn>    and the published and repriced day
+
+<dir> holds alarm.json, before.json and history.json (alarm history when the
+re-arm began and now), and for `reset` points.json and estimate. Exit 0 when
+ready, 2 to look again later, 1 when the denies must stay.
 """
 
 import json
-import os
 import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import alarm
+
+# A published point older than this says nothing about now.
+MAX_AGE = 120
 
 
-def refusal(queries: list, response: dict, cap: float, no_usage: bool) -> str | None:
-    """Return why the deny stays, or None. Print the token series without data."""
-    results: dict[str, list] = {}
-    for result in response["MetricDataResults"]:
-        results.setdefault(result["Id"], []).append(result)
-    for query in queries:
-        statuses = [result["StatusCode"] for result in results.get(query["Id"], [])]
-        if not statuses or set(statuses) != {"Complete"}:
-            return f"the metric data is incomplete ({query['Id']}: {', '.join(statuses) or 'absent'})"
+def _time(text: str) -> float:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
-    values = {name: [value for result in found for value in result["Values"]] for name, found in results.items()}
-    series = [query["Id"] for query in queries if "MetricStat" in query]
-    empty = [name for name in series if not values[name]]
-    if empty:
-        print(f"no datapoints in the last day: {' '.join(empty)}")
-    estimates = values.get("dollars", [])
-    if not all(estimate < cap for estimate in estimates):
-        return f"the estimate for the last day is {max(estimates)} dollars, not below {cap}"
-    if len(empty) == len(series):
-        if not no_usage:
-            return "there is no metric data for the last day. If there were no model calls, run with NO_USAGE=1"
-    elif not estimates:
-        return "there is token data but no estimate"
-    return None
+
+def armed(described: dict | None, before: list, history: list, cap: float, action: str) -> tuple[str, str, float]:
+    """(verdict, reason, time of the re-arm)."""
+    wrong = alarm.differences(described or {}, cap, action)
+    if wrong:
+        return "stop", f"the alarm is not the intended one ({', '.join(wrong)})", 0
+    seen = {(item["Timestamp"], item["HistorySummary"]) for item in before}
+    new = [(_time(item["Timestamp"]), item["HistorySummary"]) for item in history if (item["Timestamp"], item["HistorySummary"]) not in seen]
+    if described["StateValue"] == "ALARM" or any(summary.endswith(" to ALARM") for _, summary in new):
+        return "stop", "the alarm went to ALARM", 0
+    rearmed = max((when for when, summary in new if summary.endswith(" to INSUFFICIENT_DATA")), default=None)
+    if rearmed is None:
+        return "wait", "the re-arm is not in the alarm history yet", 0
+    if described["StateValue"] != "OK" or not any(when > rearmed and summary.endswith(" to OK") for when, summary in new):
+        return "wait", "CloudWatch has not evaluated the alarm to OK since the re-arm", 0
+    return "ready", "", rearmed
+
+
+def reset(described, before, history, points: list, estimate: float | None, cap: float, action: str, now: float) -> tuple[str, str]:
+    verdict, reason, rearmed = armed(described, before, history, cap, action)
+    if verdict != "ready":
+        return verdict, reason
+    fresh = sorted((_time(point["Timestamp"]), point["Maximum"]) for point in points)
+    fresh = [point for point in fresh if point[0] > rearmed]
+    if any(value >= cap for _, value in fresh):
+        return "stop", f"the meter published {max(value for _, value in fresh)} dollars, not below {cap}"
+    if not fresh or now - fresh[-1][0] > MAX_AGE:
+        return "wait", f"no point from the last {MAX_AGE} seconds since the re-arm"
+    if estimate is None:
+        return "wait", "the metric data is incomplete"
+    if estimate >= cap:
+        return "stop", f"the last 24 hours cost {estimate} dollars, not below {cap}"
+    return "ready", ""
 
 
 def main() -> None:
-    queries, response, cap = sys.argv[1:]
-    reason = refusal(json.loads(queries), json.loads(response), float(cap), os.environ.get("NO_USAGE") == "1")
+    mode, directory, cap, action = sys.argv[1:]
+    path = Path(directory)
+
+    def read(name: str):
+        return json.loads((path / name).read_text(encoding="utf-8"))
+
+    described = (read("alarm.json") or [None])[0]
+    facts = described, read("before.json"), read("history.json")
+    if mode == "armed":
+        verdict, reason, _ = armed(*facts, float(cap), action)
+    else:
+        text = (path / "estimate").read_text(encoding="utf-8").strip()
+        verdict, reason = reset(*facts, read("points.json"), float(text) if text else None, float(cap), action, time.time())
     if reason:
-        sys.exit(f"{reason}; the deny stays")
+        print(reason)
+    sys.exit({"ready": 0, "stop": 1, "wait": 2}[verdict])
 
 
 if __name__ == "__main__":
