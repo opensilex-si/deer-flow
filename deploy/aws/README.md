@@ -21,6 +21,10 @@ The Claude entries also declare their context window. A model without one is
 compacted at 32,000 tokens. With it, `max_trigger_tokens` in
 `config.overlay.yaml` sets the point.
 
+You can switch a chat to another model. The request to the new model leaves out
+the reasoning that other models wrote, and the stored chat keeps it. An answer
+with no recorded model keeps its reasoning only for a Claude model.
+
 ## Before you start
 
 - An AWS account with access to the five models on Bedrock, and a default

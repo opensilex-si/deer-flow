@@ -1,11 +1,23 @@
-"""``ChatBedrockConverse`` with tool schemas that Claude on Bedrock accepts."""
+"""``ChatBedrockConverse`` with the request changes this harness needs."""
 
 import json
+from collections.abc import Iterator
 from typing import Any
 
 from langchain_aws import ChatBedrockConverse
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
 _ROOT_COMBINATORS = ("oneOf", "anyOf", "allOf", "not")
+_REASONING_TYPES = ("thinking", "redacted_thinking", "reasoning_content", "reasoning")
+
+
+def _is_reasoning(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    if block.get("type") == "non_standard":
+        block = block.get("value", {})
+    return block.get("type") in _REASONING_TYPES or "reasoningContent" in block
 
 
 def _without_root_combinators(spec: dict) -> dict:
@@ -45,6 +57,28 @@ def _without_root_combinators(spec: dict) -> dict:
 
 
 class GuardedChatBedrockConverse(ChatBedrockConverse):
+    def _own_reasoning(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        """A copy of the history without the reasoning that other models wrote.
+
+        An answer with no recorded model keeps its reasoning only for Claude.
+        """
+        model = self.base_model_id or self.model_id
+        own = []
+        for message in messages:
+            if isinstance(message, AIMessage) and isinstance(message.content, list):
+                author = message.response_metadata.get("model_name")
+                if author != model and (author or self.provider != "anthropic"):
+                    message = message.model_copy(update={"content": [block for block in message.content if not _is_reasoning(block)]})
+            own.append(message)
+        return own
+
+    # The async paths of the parent run these two in a thread.
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        return super()._generate(self._own_reasoning(messages), *args, **kwargs)
+
+    def _stream(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        yield from super()._stream(self._own_reasoning(messages), *args, **kwargs)
+
     def _converse_params(self, **kwargs: Any) -> dict[str, Any]:
         # Every request passes here, whichever way its tools were bound.
         params = super()._converse_params(**kwargs)
