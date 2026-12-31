@@ -2233,21 +2233,20 @@ def _gateway_stream(fault):
         prompt = body["input"]["messages"][0]["content"]
         nonce = re.search(r"echo (\w+)-", prompt)
         turns.append(prompt)
-        tool = {"type": "tool", "content": f"{nonce[1]}-42", "status": "success"} if nonce else None
-        if not nonce:
-            pass
-        elif fault in ("no tool call", "model refused"):
-            tool = None
-        elif fault == "tool error":
-            tool["status"] = "error"
-        elif fault == "tool did not run":
-            tool["content"] = "command not found"
+        tools = []
+        if nonce and fault not in ("no tool call", "model refused"):
+            results = [f"{nonce[1]}-{number}" for number in (42, 291, 2034, 14235)]
+            if fault == "too few tool calls":
+                results = results[:3]
+            if fault == "tool did not run":
+                results = ["command not found"] * len(results)
+            tools = [{"type": "tool", "content": result, "status": "error" if fault == "tool error" else "success"} for result in results]
         chunks = [{"type": "AIMessageChunk", "id": "m1", "content": text} for text in ("do", "ne")]
         if fault == "one block" or (fault == "no second answer" and not nonce) or (fault == "short first answer" and nonce):
             chunks = chunks[:1]
         if fault == "no first answer" and nonce:
             chunks = []
-        events = ([("messages", [tool, {}])] if tool else []) + [("messages", [chunk, {}]) for chunk in chunks]
+        events = [("messages", [tool, {}]) for tool in tools] + [("messages", [chunk, {}]) for chunk in chunks]
         if fault == "run error":
             events.append(("error", {"message": "boom"}))
         if fault != "stream cut":
@@ -2266,15 +2265,33 @@ def _site_config(tmp_path, models):
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"models": models}), encoding="utf-8")
 
 
-@pytest.mark.parametrize("fault", [None, "no tool call", "tool error", "tool did not run", "one block", "short first answer", "no first answer", "no second answer", "run error", "model refused", "stream cut", "direct call allowed"])
+# What the check must say when it refuses, or None when it passes.
+CHAT_FAULTS = {
+    None: None,
+    "no tool call": "no successful tool call",
+    "tool error": "no successful tool call",
+    "tool did not run": "no successful tool call",
+    "too few tool calls": "3 successful tool calls, not four",
+    "one block": "the second turn did not stream an answer",
+    # A one-sentence answer may arrive in one piece; only the long turn shows streaming.
+    "short first answer": None,
+    "no first answer": "no answer arrived",
+    "no second answer": "the second turn did not stream an answer",
+    "run error": "the run failed",
+    "model refused": f"the run failed: error: {REFUSAL}",
+    "stream cut": "the stream did not end",
+    "direct call allowed": "the role can call",
+}
+
+
+@pytest.mark.parametrize("fault", CHAT_FAULTS)
 def test_chat_check(tmp_path, fault):
     _site_config(tmp_path, [{"name": "m", "base_model_id": "vendor.m"}])
     with _http(_gateway_stream(fault)) as url:
         result = _container_script("check_chat.py", cwd=tmp_path, ORIGIN=url, DEER_FLOW_INTERNAL_AUTH_TOKEN="secret", AWS_ENDPOINT_URL_BEDROCK_RUNTIME=url)
-    # A one-sentence answer may arrive in one piece; only the long turn shows streaming.
-    assert (result.returncode == 0) is (fault in (None, "short first answer")), result.stdout + result.stderr
-    if fault == "model refused":
-        assert f"the run failed: error: {REFUSAL}" in result.stderr, result.stderr
+    reason = CHAT_FAULTS[fault]
+    assert (result.returncode == 0) is (reason is None), result.stdout + result.stderr
+    assert reason is None or reason in result.stderr, result.stderr
 
 
 UNAUTHORIZED = (403, DENIED[1], b'{"message": "not authorized"}')
