@@ -11,8 +11,10 @@ title:
   model_name: claude-haiku-5-5
 summarization:
   model_name: claude-haiku-5-5
-  # Below the size at which Haiku costs five times as much. Compaction rewrites
-  # the history, so Claude then drops its earlier thinking.
+  # An estimate of the history alone. The system prompt, tools and kept messages
+  # come on top, so a call can still pass the 100,000 input tokens above which
+  # Haiku costs five times as much. Compaction rewrites the history, so Claude
+  # then drops its earlier thinking.
   max_trigger_tokens: 100000
 token_budget:
   enabled: true
