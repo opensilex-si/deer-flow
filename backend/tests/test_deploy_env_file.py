@@ -600,3 +600,35 @@ def test_bundled_postgres_initializes_a_database_scoped_login(tmp_path):
         assert compose("exec", "-T", "-e", "PGPASSWORD", "postgres", "psql", "-XAt", "-h", "127.0.0.1", "-U", "deerflow", "-d", "deerflow", "-c", query) == "t|f|f|f"
     finally:
         compose("down", "--volumes")
+
+
+def _compose_files(capture: Path) -> list[str]:
+    args = capture.read_text(encoding="utf-8").splitlines()
+    return [Path(args[index + 1]).name for index, arg in enumerate(args) if arg == "-f"]
+
+
+@pytest.mark.parametrize(("override", "expected"), [(None, []), ("host override.yaml", ["host override.yaml"])])
+def test_deploy_appends_the_compose_override_only_when_set(deploy_fixture, override, expected):
+    worktree, env, _, capture = deploy_fixture
+    env.pop("DEER_FLOW_COMPOSE_OVERRIDE", None)
+    if override:
+        (worktree / override).write_text("services: {}\n", encoding="utf-8")
+        env["DEER_FLOW_COMPOSE_OVERRIDE"] = override
+
+    result = _run_deploy(deploy_fixture, "down")
+
+    assert result.returncode == 0, result.stderr
+    # `down` always adds the bundled postgres file.
+    assert _compose_files(capture) == ["docker-compose.yaml", "docker-compose.postgres.yaml", *expected]
+
+
+def test_deploy_rejects_a_missing_compose_override_before_starting(deploy_fixture):
+    worktree, env, _, capture = deploy_fixture
+    env["DEER_FLOW_COMPOSE_OVERRIDE"] = str(worktree / "absent.yaml")
+
+    result = _run_deploy(deploy_fixture, "build")
+
+    assert result.returncode == 1
+    assert "DEER_FLOW_COMPOSE_OVERRIDE must name a readable file" in result.stderr
+    assert not capture.exists() or "build" not in capture.read_text(encoding="utf-8").splitlines()
+

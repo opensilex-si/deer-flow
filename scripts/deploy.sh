@@ -11,6 +11,7 @@
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
 # Set DEER_FLOW_COMPOSE_POSTGRES=1 in the deployment env file to include PostgreSQL.
+# Export DEER_FLOW_COMPOSE_OVERRIDE=<file> in the shell to add your own Compose file.
 #
 # Examples:
 #   deploy.sh                    # build + start
@@ -202,6 +203,14 @@ else
 fi
 if [ "$compose_postgres" = "1" ]; then
     COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml")
+fi
+if [ -n "${DEER_FLOW_COMPOSE_OVERRIDE:-}" ]; then
+    if [ -f "$DEER_FLOW_COMPOSE_OVERRIDE" ] && [ -r "$DEER_FLOW_COMPOSE_OVERRIDE" ]; then
+        COMPOSE_CMD+=(-f "$DEER_FLOW_COMPOSE_OVERRIDE")
+    elif [ "$CMD" != "down" ]; then
+        echo "DEER_FLOW_COMPOSE_OVERRIDE must name a readable file: $DEER_FLOW_COMPOSE_OVERRIDE" >&2
+        exit 1
+    fi
 fi
 
 resolve_runtime_path() {

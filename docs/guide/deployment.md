@@ -687,6 +687,12 @@ Pods. To keep writes on one database at a time:
 ./scripts/deploy.sh down
 ```
 
+To add host-specific Compose settings, export `DEER_FLOW_COMPOSE_OVERRIDE` with
+the path of your own Compose file. The script applies it on `build`, `start` and
+`down`, after the base and PostgreSQL files. The script reads it from the shell,
+not from `.env`. Compose resolves relative paths inside the file against
+`docker/`.
+
 ### Runtime-installed extensions
 
 The production Compose file and the Helm chart set `DEER_FLOW_EXTENSIONS_DIR`
