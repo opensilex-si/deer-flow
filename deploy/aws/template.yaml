@@ -1,0 +1,64 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: DeerFlow host. No inbound rules. The data volume is managed by deploy.sh, not by this stack.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  AmiId:
+    # Not an SSM parameter type: that would re-resolve on every update and replace the instance.
+    Type: AWS::EC2::Image::Id
+  InstanceType:
+    Type: String
+    Default: c7g.2xlarge
+  InstanceProfileName:
+    Type: String
+    Default: deerflow-instance
+
+Resources:
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DeerFlow host, egress only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: []
+      Tags:
+        - {Key: app, Value: deerflow}
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfileName
+      DisableApiTermination: true
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubnetId
+          GroupSet: [!Ref SecurityGroup]
+          # Outbound only; the security group has no inbound rule.
+          AssociatePublicIpAddress: true
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      PropagateTagsToVolumeOnCreation: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 30
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - {Key: app, Value: deerflow}
+        - {Key: Name, Value: !Ref "AWS::StackName"}
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+  SecurityGroupId:
+    Value: !Ref SecurityGroup
+  AvailabilityZone:
+    Value: !GetAtt Instance.AvailabilityZone

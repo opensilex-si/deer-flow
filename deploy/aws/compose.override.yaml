@@ -1,0 +1,16 @@
+# Loaded through DEER_FLOW_COMPOSE_OVERRIDE. Gives the Gateway a fixed address so
+# that host/metadata-firewall.sh can let it, and only it, reach instance metadata.
+# The addresses here and in that script must match.
+services:
+  gateway:
+    networks:
+      deer-flow:
+        ipv4_address: 172.30.0.200
+
+networks:
+  deer-flow:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          # Dynamic addresses stay in the lower half, away from the Gateway's.
+          ip_range: 172.30.0.0/25

@@ -1,0 +1,19 @@
+[Unit]
+Description=Cloudflare Tunnel connector for DeerFlow
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+RequiresMountsFor=/data
+
+[Service]
+RuntimeDirectory=cloudflared
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/local/lib/deerflow/cloudflared-config.sh
+ExecStartPre=/usr/local/lib/deerflow/start-guard.sh
+ExecStart=/usr/bin/cloudflared --no-autoupdate --config /run/cloudflared/config.yml tunnel run
+TimeoutStartSec=600
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

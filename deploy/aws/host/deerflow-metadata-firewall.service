@@ -1,0 +1,11 @@
+[Unit]
+Description=Block instance metadata for DeerFlow containers except the Gateway
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/deerflow/metadata-firewall.sh
+
+[Install]
+WantedBy=multi-user.target
