@@ -52,6 +52,7 @@ discord = ["discord.py>=2.7.0"]
 buzz = ["coincurve>=20.0.0"]
 monocle = ["deerflow-harness[monocle]"]
 ollama = ["deerflow-harness[ollama]"]
+bedrock = ["deerflow-harness[bedrock]"]
 browser = ["deerflow-harness[browser]"]
 memory-zh = ["deerflow-harness[memory-zh]"]
 # Remote sandbox provider SDKs, so a Docker build can select them with UV_EXTRAS
@@ -69,6 +70,9 @@ dev = [
     # Direct SDK use in Claude provider serialization tests.
     "anthropic>=0.97.0",
     "blockbuster>=1.5.26,<1.6",
+    # Also deerflow-harness[bedrock]; kept in the dev group so the AWS deployment
+    # tests construct the real Bedrock model.
+    "langchain-aws==1.7.3",
     "hypothesis>=6.100,<7",
     "jsonschema>=4.26.0",
     # Only docker/provisioner/app.py and the provisioner tests import the

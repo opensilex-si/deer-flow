@@ -1,0 +1,51 @@
+# Keys that replace or extend config.example.yaml on the AWS host.
+# render_config.py merges this file and fills the __NAME__ placeholders.
+models:
+  - name: claude-sonnet-5-6
+    display_name: Claude Sonnet 5.6
+    use: langchain_aws:ChatBedrockConverse
+    model: __SONNET_PROFILE_ARN__
+    provider: anthropic
+    region_name: us-east-1
+    base_model_id: anthropic.claude-sonnet-5-6
+    max_tokens: 8192
+    supports_thinking: false
+    supports_vision: true
+    # Identical on both models: one shared window per Gateway process.
+    request_admission: &admission
+      group: bedrock
+      requests_per_minute: 20
+      tokens_per_minute: 600000
+  - name: claude-haiku-5-5
+    display_name: Claude Haiku 5.5
+    use: langchain_aws:ChatBedrockConverse
+    model: __HAIKU_PROFILE_ARN__
+    provider: anthropic
+    region_name: us-east-1
+    base_model_id: anthropic.claude-haiku-5-5
+    # langchain-aws 1.7.3 does not list this model and would disable streaming.
+    disable_streaming: false
+    max_tokens: 8192
+    supports_thinking: false
+    supports_vision: true
+    request_admission: *admission
+title:
+  model_name: claude-haiku-5-5
+summarization:
+  model_name: claude-haiku-5-5
+token_budget:
+  enabled: true
+  max_tokens: 1000000
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  # Tag for readers, digest for Docker. The multi-arch index includes arm64.
+  image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0@sha256:6328d7fd2f0ff0b4c147c3d05b3df1ce331f4a482eb6e550ecd64ed1fcf906e7
+  allow_host_bash: false
+  network:
+    mode: allowlist
+    allow_domains:
+      - pypi.org
+      - files.pythonhosted.org
+      - registry.npmjs.org
+    approval: deny
+    proxy_image: deer-flow-sandbox-network-proxy:local
