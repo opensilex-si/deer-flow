@@ -847,6 +847,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         from deerflow.models.gemini import Gemini38FlashChatModel, GeminiChatModel
 
         model_class = Gemini38FlashChatModel if effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash") else GeminiChatModel
+    if model_config.use == "langchain_aws:ChatBedrockConverse":
+        from deerflow.models.bedrock import GuardedChatBedrockConverse
+
+        model_class = GuardedChatBedrockConverse
     if (
         _is_official_openai_endpoint(model_class, effective_model_settings)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS

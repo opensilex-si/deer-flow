@@ -22,9 +22,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from botocore.client import BaseClient
+from langchain_core.tools import StructuredTool
 
+from deerflow.agents.lead_agent.agent import make_lead_agent
 from deerflow.community.aio_sandbox import network_proxy
-from deerflow.config.app_config import AppConfig
+from deerflow.config.app_config import AppConfig, reset_app_config
 from deerflow.models import create_chat_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +83,79 @@ def test_both_bedrock_models_construct_offline_with_shared_admission(tmp_path, m
     # Each sandbox may use 2 CPUs and 2 GB, on hosts with 4 or 8 vCPU.
     assert config.sandbox.replicas == 2
     assert "@sha256:" in config.sandbox.image
+
+
+def _requests_sent_to_bedrock(monkeypatch, tmp_path):
+    """The rendered config, with every Bedrock request recorded and refused."""
+    sent: list[dict] = []
+
+    def record(client, operation, params):
+        sent.append(params)
+        raise RuntimeError("recorded")
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", record)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    path = tmp_path / "config.yaml"
+    path.write_text(_rendered(), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(path))
+    reset_app_config()
+    return sent
+
+
+def _tool_specs(request: dict) -> dict[str, dict]:
+    return {tool["toolSpec"]["name"]: tool["toolSpec"] for tool in request["toolConfig"]["tools"]}
+
+
+def _assert_bedrock_accepts(specs: dict[str, dict]) -> None:
+    refused = {name: sorted(spec["inputSchema"]["json"].keys() & {"oneOf", "anyOf", "allOf", "not"}) for name, spec in specs.items()}
+    assert {name: keys for name, keys in refused.items() if keys} == {}
+
+
+@pytest.mark.parametrize(("model", "options"), [("claude-sonnet-5-6", {}), ("claude-haiku-5-5", {"subagent_enabled": True, "is_plan_mode": True})])
+def test_no_lead_agent_tool_schema_is_refused_by_bedrock(tmp_path, monkeypatch, model, options):
+    sent = _requests_sent_to_bedrock(monkeypatch, tmp_path)
+    context = {"thread_id": "t1", "model_name": model, **options}
+    agent = make_lead_agent({"configurable": context})
+
+    # The agent turns the refused request into an error message.
+    for _ in agent.stream({"messages": [("human", "hi")]}, {"configurable": context}, context=context, stream_mode="messages"):
+        pass
+
+    specs = _tool_specs(sent[0])
+    _assert_bedrock_accepts(specs)
+    # The tool is still offered, with every argument and the rule between them.
+    edit = specs["str_replace"]
+    assert {"path", "old_str", "new_str", "edits"} <= edit["inputSchema"]["json"]["properties"].keys()
+    assert "Use either old_str and new_str, or edits" in edit["description"]
+    assert '"required": ["edits"]' in edit["description"]
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf", "allOf"])
+def test_a_tool_added_later_keeps_the_arguments_of_its_branches(tmp_path, monkeypatch, keyword):
+    sent = _requests_sent_to_bedrock(monkeypatch, tmp_path)
+    schema = {
+        "$defs": {"ById": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+        keyword: [{"$ref": "#/$defs/ById"}, {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}],
+    }
+    original = json.loads(json.dumps(schema))
+    tool = StructuredTool(name="mcp_find", description="Find one record.", args_schema=schema, func=lambda **kwargs: "")
+    model = create_chat_model("claude-sonnet-5-6", app_config=AppConfig.from_file(str(tmp_path / "config.yaml")), attach_tracing=False)
+
+    with pytest.raises(RuntimeError, match="recorded"):
+        model.bind_tools([tool]).invoke("hi")
+
+    specs = _tool_specs(sent[0])
+    _assert_bedrock_accepts(specs)
+    sent_schema = specs["mcp_find"]["inputSchema"]["json"]
+    assert sent_schema["type"] == "object"
+    assert sent_schema["properties"] == {"id": {"type": "integer"}, "name": {"type": "string"}}
+    # Only `allOf` demands the arguments of every branch.
+    assert sorted(sent_schema.get("required", [])) == (["id", "name"] if keyword == "allOf" else [])
+    assert keyword in specs["mcp_find"]["description"]
+    assert tool.args_schema == original
 
 
 # ── Start guard and connector config ────────────────────────────────────────
