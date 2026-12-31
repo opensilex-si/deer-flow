@@ -1,7 +1,7 @@
 """Two real runs per model through the Gateway, and the refused direct calls.
 
 The first run makes a chain of tool calls, the second continues the same thread.
-Runs inside the Gateway container. Costs about a dollar. It uses the HTTP API, so
+Runs inside the Gateway container. Costs about three dollars, most of it on Astra and Sonnet. It uses the HTTP API, so
 that the run takes the path of a user's run.
 """
 
@@ -88,7 +88,7 @@ for model in (entry["name"] for entry in models):
     if model.startswith("claude"):
         # Enough history that a chat whose model has no declared context window
         # is compacted, which rewrites what Claude's thinking is bound to.
-        prompt += "\n\nIgnore this filler: " + "alpha beta " * 13000
+        prompt += "\n\nIgnore this filler: " + "alpha beta " * 4000
     tools, pieces = run(thread, model, prompt)
     # The shell computed 42, so the commands ran in the sandbox.
     ran = [message for message in tools if message.get("status") != "error" and f"{nonce}-" in text(message.get("content"))]
